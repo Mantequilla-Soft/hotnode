@@ -55,12 +55,9 @@ class MongoValidator {
       
       if (this.nodeType === 'infrastructure') {
         // Infrastructure node: Use MongoDB directly
+        // Shared client (public CID API uses it too): leave it connected.
         await this.mongo.connect();
-        try {
-          validationResults = await this.mongo.validateCIDs(cids);
-        } finally {
-          await this.mongo.disconnect();
-        }
+        validationResults = await this.mongo.validateCIDs(cids);
       } else {
         // Community node: Use remote validation API
         validationResults = await this.validationClient.validateCIDs(cids);

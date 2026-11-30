@@ -103,8 +103,14 @@ class MongoDBClient {
   /**
    * Batch validate multiple CIDs
    * Returns array of { cid, valid } objects
+   *
+   * embed-video is one exact $in. The legacy collection is one
+   * findLegacyVideoByCID per remaining CID (escaped, anchored prefix, answered
+   * from the video_v2 index), a few at a time. Never join the CIDs into one
+   * `(a|b|c)` regex: Mongo can't derive a prefix range from it and walks the
+   * whole index, and unescaped input would be injected into the pattern.
    */
-  async validateCIDs(cids) {
+  async validateCIDs(cids, { concurrency = 8 } = {}) {
     try {
       if (!this.connected) {
         await this.connect();
@@ -113,45 +119,27 @@ class MongoDBClient {
       console.log(`Validating ${cids.length} CIDs against MongoDB...`);
       const foundCIDs = new Set();
 
-      // Check legacy videos collection - build ipfs:// URL patterns
-      const legacyCollection = this.db.collection(config.mongodb.collection_legacy);
-      
-      // Build array of possible ipfs:// URL formats for each CID
-      const ipfsUrls = cids.flatMap(cid => [
-        `ipfs://${cid}/manifest.m3u8`,  // Most common format
-        `ipfs://${cid}`,                 // Without path
-      ]);
-      
-      // Query with $or to match any of the patterns
-      const legacyVideos = await legacyCollection.find({
-        video_v2: { 
-          $regex: new RegExp(`^ipfs://(${cids.join('|')})(/|$)`)
-        }
-      }).toArray();
-      
-      console.log(`Found ${legacyVideos.length} matches in legacy collection`);
-      
-      // Extract CIDs from found videos
-      legacyVideos.forEach(video => {
-        const extractedCID = this.extractCIDFromIPFSUrl(video.video_v2);
-        if (extractedCID && cids.includes(extractedCID)) {
-          foundCIDs.add(extractedCID);
-        }
-      });
-
       // Check new embed-video collection - direct CID match
       const newCollection = this.db.collection(config.mongodb.collection_new);
-      const embedVideos = await newCollection.find({
-        manifest_cid: { $in: cids }
-      }).toArray();
-      
-      console.log(`Found ${embedVideos.length} matches in embed-video collection`);
-      
+      const embedVideos = await newCollection.find(
+        { manifest_cid: { $in: cids } },
+        { projection: { manifest_cid: 1 } }
+      ).toArray();
       embedVideos.forEach(video => {
-        if (video.manifest_cid) {
-          foundCIDs.add(video.manifest_cid);
-        }
+        if (video.manifest_cid) foundCIDs.add(video.manifest_cid);
       });
+      console.log(`Found ${embedVideos.length} matches in embed-video collection`);
+
+      // Legacy collection, only for CIDs not already found
+      const remaining = [...new Set(cids)].filter(cid => !foundCIDs.has(cid));
+      let next = 0;
+      const lookup = async () => {
+        while (next < remaining.length) {
+          const cid = remaining[next++];
+          if (await this.findLegacyVideoByCID(cid)) foundCIDs.add(cid);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(concurrency, remaining.length) }, lookup));
 
       console.log(`Validation complete: ${foundCIDs.size}/${cids.length} CIDs found`);
 
