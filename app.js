@@ -25,6 +25,7 @@ const syncLastServedWorker = require('./workers/syncLastServedWorker');
 const healthRoutes = require('./routes/health');
 const adminRoutes = require('./routes/admin');
 const apiRoutes = require('./routes/api');
+const publicRoutes = require('./routes/public');
 const { createS3CallbackRouter } = require('./routes/s3Callback');
 const { getS3Worker } = require('./workers/s3Worker');
 
@@ -79,6 +80,7 @@ app.locals.config = config;
 
 // Routes
 app.use('/health', healthRoutes);
+app.use('/api/public', publicRoutes);
 app.use('/api', apiRoutes);
 app.use('/', adminRoutes);
 

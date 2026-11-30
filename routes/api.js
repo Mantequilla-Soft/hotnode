@@ -60,21 +60,18 @@ router.post('/validate/cid/:cid', async (req, res) => {
     const mongo = getMongoDBClient();
     await mongo.connect();
     
-    try {
-      // Use batch validation method for efficiency (even for single CID)
-      const results = await mongo.validateCIDs([cid]);
-      const valid = results[0]?.valid || false;
-      
-      logger.info(`CID validation request: ${cid} - ${valid ? 'VALID' : 'INVALID'}`);
-      
-      res.json({
-        cid,
-        valid,
-        timestamp: new Date().toISOString()
-      });
-    } finally {
-      await mongo.disconnect();
-    }
+    // Shared client (workers use it too): never disconnect it here.
+    // Use batch validation method for efficiency (even for single CID)
+    const results = await mongo.validateCIDs([cid]);
+    const valid = results[0]?.valid || false;
+    
+    logger.info(`CID validation request: ${cid} - ${valid ? 'VALID' : 'INVALID'}`);
+    
+    res.json({
+      cid,
+      valid,
+      timestamp: new Date().toISOString()
+    });
   } catch (error) {
     logger.error('CID validation failed:', error);
     res.status(500).json({ 
@@ -103,6 +100,10 @@ router.post('/validate/batch', async (req, res) => {
       return res.status(400).json({ error: 'Maximum 100 CIDs per batch' });
     }
 
+    if (!cids.every(cid => typeof cid === 'string' && cid.length > 0 && cid.length <= 128)) {
+      return res.status(400).json({ error: 'Each CID must be a non-empty string' });
+    }
+
     // Check if this node has MongoDB access (infrastructure node)
     const nodeType = process.env.NODE_TYPE || 'infrastructure';
     
@@ -116,24 +117,21 @@ router.post('/validate/batch', async (req, res) => {
     const mongo = getMongoDBClient();
     await mongo.connect();
     
-    try {
-      const results = await mongo.validateCIDs(cids);
-      
-      const validCount = results.filter(r => r.valid).length;
-      logger.info(`Batch CID validation: ${validCount}/${cids.length} valid`);
-      
-      res.json({
-        results,
-        summary: {
-          total: cids.length,
-          valid: validCount,
-          invalid: cids.length - validCount
-        },
-        timestamp: new Date().toISOString()
-      });
-    } finally {
-      await mongo.disconnect();
-    }
+    // Shared client (workers use it too): never disconnect it here.
+    const results = await mongo.validateCIDs(cids);
+    
+    const validCount = results.filter(r => r.valid).length;
+    logger.info(`Batch CID validation: ${validCount}/${cids.length} valid`);
+    
+    res.json({
+      results,
+      summary: {
+        total: cids.length,
+        valid: validCount,
+        invalid: cids.length - validCount
+      },
+      timestamp: new Date().toISOString()
+    });
   } catch (error) {
     logger.error('Batch CID validation failed:', error);
     res.status(500).json({ 

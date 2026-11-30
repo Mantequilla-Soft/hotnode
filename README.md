@@ -166,6 +166,27 @@ Response includes:
 - Bandwidth metrics (24h)
 - Pin counts (total, pending, overdue)
 
+## Public CID Check API
+
+Third-party apps can ask whether a CID is a real 3Speak video. This is the same
+check the dashboard's MongoDB validator runs (legacy `videos.video_v2` or
+`embed-video.manifest_cid`). No auth, CORS open to any origin.
+
+```bash
+GET https://your-server/api/public/cid/<cid>
+```
+
+| Status | Body | Meaning |
+|---|---|---|
+| 200 | `{"cid":"Qm...","valid":true}` | Known 3Speak video |
+| 200 | `{"cid":"Qm...","valid":false}` | Not a 3Speak video (or not indexed yet) |
+| 400 | `{"error":"Not a valid CID"}` | Not a CIDv0 (`Qm...`) or base32 CIDv1 (`bafy...`) |
+| 429 | `{"error":"Too many requests, slow down"}` | Over 120 requests/minute per IP |
+| 503 | `{"error":"..."}` | Database unreachable, or a community node. Retry later; this does **not** mean invalid |
+
+Answers are cached for 10 minutes when valid and 1 minute when invalid (`Cache-Control` says so).
+Only infrastructure nodes answer. Community nodes keep using `POST /api/validate/*`.
+
 ## Workers
 
 The service runs several background workers:
