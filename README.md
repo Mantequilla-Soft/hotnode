@@ -170,7 +170,9 @@ Response includes:
 
 Third-party apps can ask whether a CID is a real 3Speak video. This is the same
 check the dashboard's MongoDB validator runs (legacy `videos.video_v2` or
-`embed-video.manifest_cid`). No auth, CORS open to any origin.
+`embed-video.manifest_cid`). No auth. CORS is open to any origin, including
+desktop web views (`Origin: null`, `tauri://`, `app://`). Preflights allow any
+request headers, and the `RateLimit-*` / `Retry-After` headers are readable from JS.
 
 ```bash
 GET https://your-server/api/public/cid/<cid>
