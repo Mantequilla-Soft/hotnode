@@ -49,11 +49,25 @@ const limiter = rateLimit({
   message: { error: 'Too many requests, slow down' }
 });
 
-// Any site may call this from a browser; no cookies are involved.
+// Any origin may call this: websites, and desktop apps whose web views send
+// `Origin: null` (Electron file://) or custom schemes (tauri://, app://).
+// No cookies are involved, so `*` is safe. Preflights echo whatever headers
+// the app asks to send (an app adding e.g. Authorization or X-App-Version
+// must not be blocked by a header we ignore anyway), and the rate-limit
+// headers are exposed so browser code can back off.
+const EXPOSED = 'RateLimit-Policy, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Retry-After';
+
 router.use((req, res, next) => {
   res.set('Access-Control-Allow-Origin', '*');
   res.set('Access-Control-Allow-Methods', 'GET, OPTIONS');
-  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  res.set('Access-Control-Expose-Headers', EXPOSED);
+  if (req.method === 'OPTIONS') {
+    const asked = req.get('Access-Control-Request-Headers');
+    if (asked) res.set('Access-Control-Allow-Headers', asked);
+    res.set('Access-Control-Max-Age', '86400');
+    res.vary('Access-Control-Request-Headers');
+    return res.sendStatus(204);
+  }
   next();
 });
 

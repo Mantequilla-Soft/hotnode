@@ -84,3 +84,36 @@ describe('GET /api/public/cid/:cid', () => {
     assert.equal(r.statusCode, 503);
   });
 });
+
+describe('CORS for websites and desktop apps', () => {
+  const cors = router.stack.find(l => !l.route).handle;
+
+  function run(req) {
+    const r = res();
+    r.vary = h => { r.headers.Vary = h; return r; };
+    r.sendStatus = code => { r.statusCode = code; return r; };
+    let nexted = false;
+    cors({ method: 'GET', get: h => (req.headers || {})[h.toLowerCase()], ...req }, r, () => { nexted = true; });
+    return { r, nexted };
+  }
+
+  test('preflight from Electron (Origin: null) allows the headers it asks for', () => {
+    const { r, nexted } = run({
+      method: 'OPTIONS',
+      headers: { origin: 'null', 'access-control-request-method': 'GET', 'access-control-request-headers': 'authorization, x-app-version' }
+    });
+    assert.equal(nexted, false);
+    assert.equal(r.statusCode, 204);
+    assert.equal(r.headers['Access-Control-Allow-Origin'], '*');
+    assert.equal(r.headers['Access-Control-Allow-Headers'], 'authorization, x-app-version');
+    assert.equal(r.headers['Access-Control-Max-Age'], '86400');
+  });
+
+  test('GET exposes rate-limit headers and continues to the route', () => {
+    const { r, nexted } = run({ headers: { origin: 'tauri://localhost' } });
+    assert.equal(nexted, true);
+    assert.equal(r.headers['Access-Control-Allow-Origin'], '*');
+    assert.match(r.headers['Access-Control-Expose-Headers'], /RateLimit-Remaining/);
+    assert.match(r.headers['Access-Control-Expose-Headers'], /Retry-After/);
+  });
+});
