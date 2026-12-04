@@ -6,6 +6,37 @@ const config = require('../utils/config');
 const { LAST_SYNC_OK_KEY } = require('./syncLastServedWorker');
 const { getThresholds } = require('../utils/capacity');
 const { getS3Worker } = require('./s3Worker');
+const { checkPlayback } = require('../utils/playerCheck');
+const { videoIdentity } = require('../utils/videoIdentity');
+
+const SAFE_S3_STATES = new Set(['copied', 'archived']);
+
+/**
+ * Should a pin the migrator rejected be let go? Pure, for tests.
+ * `playback` is checkPlayback()'s answer for the pin's post;
+ * `stateOf(cid)` gives another pin's s3_state here (or null).
+ * → { unpin: true, reason } or { unpin: false, reason }
+ */
+function decideRejected(playback, stateOf) {
+  switch (playback.verdict) {
+    case 'plays_this':
+      return { unpin: false, reason: 'the player still plays this CID' };
+    case 'placeholder':
+      if (playback.storyExpired) return { unpin: true, reason: 'expired story (player shows the placeholder)' };
+      if (playback.status === 'failed') return { unpin: true, reason: 'encoding failed (player shows the placeholder)' };
+      return { unpin: false, reason: `player shows a placeholder, status "${playback.status || 'unknown'}"` };
+    case 'plays_other': {
+      const others = playback.otherCids || [];
+      const unsafe = others.filter((c) => !SAFE_S3_STATES.has(stateOf(c)));
+      if (!others.length || unsafe.length) {
+        return { unpin: false, reason: `post plays ${unsafe[0] || 'another CID'}, which is not copied to S3 yet` };
+      }
+      return { unpin: true, reason: `replaced: post plays ${others.join(', ')} (copied to S3)` };
+    }
+    default:
+      return { unpin: false, reason: playback.reason || 'player answer unclear' };
+  }
+}
 
 /**
  * Cleanup Worker
@@ -25,6 +56,89 @@ class CleanupWorker {
     // NULL/old last_served_at enough to unpin on it.
     this.maxSyncAgeHours = Math.max(24, 3 * (Number(config.retention.sync_interval_hours) || 4));
     this.invalidRetentionDays = config.cleanup.invalid_retention_days;
+    this.unpinRejected = config.cleanup.unpin_rejected;
+    this.rejectedGraceDays = config.cleanup.rejected_grace_days;
+    this.checkPlayback = checkPlayback;
+    this.mongo = null; // resolved lazily: only pins without owner/permlink need it
+  }
+
+  getMongo() {
+    if (!this.mongo) this.mongo = require('../utils/mongo').getMongoDBClient();
+    return this.mongo;
+  }
+
+  /** owner/permlink for the player check: the pin's own, else Mongo's. */
+  async identityOf(pin) {
+    if (pin.owner && pin.permlink) return { owner: pin.owner, permlink: pin.permlink };
+    try {
+      const video = await this.getMongo().getVideoMetadata(pin.cid);
+      return video ? videoIdentity(video) : { owner: null, permlink: null };
+    } catch (error) {
+      logger.warn(`Mongo lookup failed for rejected pin ${pin.cid}: ${error.message}`);
+      return { owner: null, permlink: null };
+    }
+  }
+
+  /**
+   * Unpin pins the migrator refused to copy, but only those the live player
+   * confirms nobody can watch: its post shows the expired-story or
+   * failed-encode placeholder, or plays a newer CID that is already safe in
+   * S3. A pin whose post can't be found, whose player answer is unclear, or
+   * that is still processing stays pinned. S3 target only.
+   * `dryRun` decides and reports without unpinning.
+   */
+  async unpinDeadRejectedContent({ dryRun = false } = {}) {
+    const result = { unpinned: 0, kept: 0, bytesFreed: 0, errors: [], decisions: [] };
+    if (!this.unpinRejected) return result;
+    if (!(await getS3Worker().isOn())) return result;
+
+    const pins = await this.db.getRejectedPinsForCleanup(this.rejectedGraceDays);
+    if (pins.length === 0) {
+      logger.info('No rejected pins to check');
+      return result;
+    }
+    logger.info(`Checking ${pins.length} rejected pins against the player${dryRun ? ' (dry run)' : ''}`);
+
+    const states = new Map();
+    const stateOf = (cid) => states.get(cid) ?? null;
+
+    for (const pin of pins) {
+      try {
+        const { owner, permlink } = await this.identityOf(pin);
+        const playback = await this.checkPlayback(owner, permlink, pin.cid);
+        for (const other of playback.otherCids || []) {
+          if (!states.has(other)) states.set(other, (await this.db.getPin(other))?.s3_state ?? null);
+        }
+        const decision = decideRejected(playback, stateOf);
+        result.decisions.push({ cid: pin.cid, owner, permlink, code: pin.s3_error_code, bytes: pin.size_bytes || 0, ...decision });
+
+        if (!decision.unpin) {
+          result.kept++;
+          logger.info(`Keeping rejected pin ${pin.cid} (${owner || '?'}/${permlink || '?'}): ${decision.reason}`);
+          continue;
+        }
+        if (dryRun) {
+          result.unpinned++;
+          result.bytesFreed += pin.size_bytes || 0;
+          continue;
+        }
+        await this.ipfs.pinRm(pin.cid);
+        await this.db.updatePin(pin.cid, {
+          unpinned: 1,
+          unpinned_at: new Date().toISOString(),
+          notes: `Unpinned (rejected by migrator): ${decision.reason}`
+        });
+        result.unpinned++;
+        result.bytesFreed += pin.size_bytes || 0;
+        logger.info(`Unpinned rejected: ${pin.cid} (${owner || '?'}/${permlink || '?'}): ${decision.reason}`);
+      } catch (error) {
+        result.errors.push(`${pin.cid}: ${error.message}`);
+        logger.error(`Failed to handle rejected pin ${pin.cid}:`, error.message);
+      }
+    }
+
+    logger.info(`Rejected pins: ${dryRun ? 'would unpin' : 'unpinned'} ${result.unpinned}, kept ${result.kept}, ${result.bytesFreed} bytes`);
+    return result;
   }
 
   /**
@@ -221,6 +335,7 @@ class CleanupWorker {
           FROM pins
           WHERE julianday('now') - julianday(added_at) > 7
           AND migrated = 0
+          AND COALESCE(s3_state, '') <> 'rejected'
           ORDER BY added_at ASC
           LIMIT 1
         `);
@@ -265,6 +380,8 @@ class CleanupWorker {
       invalid_cleaned: 0,
       bytes_freed_migrated: 0,
       bytes_freed_invalid: 0,
+      rejected_unpinned: 0,
+      bytes_freed_rejected: 0,
       gc_freed_bytes: 0,
       gc_duration: 0,
       overdue_pins: 0,
@@ -287,6 +404,13 @@ class CleanupWorker {
       summary.bytes_freed_invalid = invalidResult.bytesFreed || 0;
       summary.errors.push(...invalidResult.errors);
 
+      // Unpin rejected pins the player confirms are dead. Counted with the
+      // invalid ones in cleanup_stats (no schema change); detailed below.
+      const rejectedResult = await this.unpinDeadRejectedContent();
+      summary.rejected_unpinned = rejectedResult.unpinned;
+      summary.bytes_freed_rejected = rejectedResult.bytesFreed;
+      summary.errors.push(...rejectedResult.errors);
+
       // Run garbage collection
       const gcResult = await this.runGarbageCollection();
       summary.gc_freed_bytes = gcResult.freed;
@@ -302,9 +426,9 @@ class CleanupWorker {
       // Update cleanup stats for today
       const today = new Date().toISOString().split('T')[0];
       await this.db.updateCleanupStats(today, {
-        invalid_pins_removed: summary.invalid_cleaned,
+        invalid_pins_removed: summary.invalid_cleaned + summary.rejected_unpinned,
         migrated_pins_unpinned: summary.migrated_unpinned,
-        bytes_freed_invalid: summary.bytes_freed_invalid,
+        bytes_freed_invalid: summary.bytes_freed_invalid + summary.bytes_freed_rejected,
         bytes_freed_migrated: summary.bytes_freed_migrated,
         gc_runs: 1,
         gc_duration_seconds: summary.gc_duration,
@@ -330,6 +454,15 @@ class CleanupWorker {
         });
       }
       
+      if (summary.rejected_unpinned > 0) {
+        await this.db.logEvent({
+          event_type: 'cleanup_rejected',
+          severity: 'info',
+          message: `Unpinned ${summary.rejected_unpinned} rejected pins the player no longer plays (${(summary.bytes_freed_rejected / (1024 * 1024 * 1024)).toFixed(2)} GB)`,
+          metadata: { count: summary.rejected_unpinned, bytes: summary.bytes_freed_rejected }
+        });
+      }
+
       if (summary.gc_freed_bytes > 0) {
         await this.db.logEvent({
           event_type: 'gc_complete',
@@ -377,5 +510,6 @@ module.exports = {
     const worker = getCleanupWorker();
     return await worker.run();
   },
-  getCleanupWorker
+  getCleanupWorker,
+  decideRejected
 };

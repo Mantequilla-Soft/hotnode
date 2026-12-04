@@ -123,7 +123,19 @@ const config = {
     // the old 30s bound only ever fired when the daemon was already wedged,
     // and abandoning the call then just leaked another lock holder. Keep it
     // generous so a healthy-but-busy node is never hung up on.
-    pin_rm_timeout_ms: optionalInt('IPFS_PIN_RM_TIMEOUT_MS', 120000)
+    pin_rm_timeout_ms: optionalInt('IPFS_PIN_RM_TIMEOUT_MS', 120000),
+
+    // Pins the migrator rejected (S3 target) are unpinned at the daily
+    // cleanup once they are this old AND the live player confirms their post
+    // no longer plays them (see CleanupWorker.unpinDeadRejectedContent).
+    // Set CLEANUP_UNPIN_REJECTED=false to keep every rejected pin.
+    unpin_rejected: optional('CLEANUP_UNPIN_REJECTED', 'true') !== 'false',
+    rejected_grace_days: optionalInt('CLEANUP_REJECTED_GRACE_DAYS', 7)
+  },
+
+  // The public 3speak player, asked what a post actually plays.
+  player: {
+    api_url: optional('PLAYER_API_URL', 'https://play.3speak.tv')
   },
 
   /**

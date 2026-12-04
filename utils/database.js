@@ -210,7 +210,7 @@ class Database {
         SUM(CASE WHEN status = 'valid' AND migrated = 0 THEN 1 ELSE 0 END) as pending_migration,
         SUM(CASE WHEN migrated = 1 THEN 1 ELSE 0 END) as migrated,
         SUM(CASE WHEN status = 'invalid' THEN 1 ELSE 0 END) as invalid,
-        SUM(CASE WHEN julianday('now') - julianday(added_at) > 7 AND migrated = 0 THEN 1 ELSE 0 END) as overdue,
+        SUM(CASE WHEN julianday('now') - julianday(added_at) > 7 AND migrated = 0 AND COALESCE(s3_state, '') <> 'rejected' THEN 1 ELSE 0 END) as overdue,
         SUM(CASE WHEN s3_state = 'requested' THEN 1 ELSE 0 END) as s3_requested,
         SUM(CASE WHEN s3_state = 'copied' THEN 1 ELSE 0 END) as s3_copied,
         SUM(CASE WHEN s3_state = 'archived' THEN 1 ELSE 0 END) as s3_archived,
@@ -251,6 +251,23 @@ class Database {
       LIMIT ?
     `;
     return this.all(sql, [startDays, limit]);
+  }
+
+  // Pins the migrator refused to copy (not_ready: expired story, failed or
+  // unfinished encode; not_in_mongo: no video record for this CID) that are
+  // still held here and at least `graceDays` old. The cleanup worker checks
+  // each against the live player before it lets one go.
+  async getRejectedPinsForCleanup(graceDays) {
+    const sql = `
+      SELECT * FROM pins
+      WHERE s3_state = 'rejected'
+      AND s3_error_code IN ('not_ready', 'not_in_mongo')
+      AND status = 'valid'
+      AND unpinned = 0
+      AND julianday('now') - julianday(added_at) >= ?
+      ORDER BY added_at ASC
+    `;
+    return this.all(sql, [graceDays]);
   }
 
   // Requests with no answer for this long: ask the migrator where they stand.
@@ -317,6 +334,7 @@ class Database {
       SELECT * FROM pins 
       WHERE status = 'valid'
       AND migrated = 0 
+      AND COALESCE(s3_state, '') <> 'rejected'
       AND julianday('now') - julianday(added_at) > 7
       ORDER BY added_at ASC
     `;
@@ -328,6 +346,7 @@ class Database {
       SELECT COUNT(*) as count FROM pins 
       WHERE status = 'valid' 
       AND migrated = 0 
+      AND COALESCE(s3_state, '') <> 'rejected'
       AND julianday('now') - julianday(added_at) >= 4
     `;
     const result = await this.get(sql);

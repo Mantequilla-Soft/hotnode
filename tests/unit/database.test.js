@@ -68,3 +68,29 @@ describe('getOverduePins', () => {
     assert.deepEqual(pins.map(p => p.cid), ['twenty', 'ten']);
   });
 });
+
+describe('rejected pins', () => {
+  async function addRejected(cid, { daysAgo, code = 'not_ready', unpinned = 0, state = 'rejected' }) {
+    await addPin(cid, { daysAgo });
+    await db.run(`UPDATE pins SET s3_state = ?, s3_error_code = ?, unpinned = ? WHERE cid = ?`, [state, code, unpinned, cid]);
+  }
+
+  test('are not counted as overdue', async () => {
+    await addPin('stuck', { daysAgo: 10 });
+    await addRejected('story', { daysAgo: 10 });
+    assert.equal((await db.getPinStats()).overdue, 1);
+    assert.deepEqual((await db.getOverduePins()).map(p => p.cid), ['stuck']);
+    assert.equal(await db.getOverdueCount(), 1);
+  });
+
+  test('getRejectedPinsForCleanup: held, old enough, known codes only', async () => {
+    await addRejected('old-story', { daysAgo: 10 });
+    await addRejected('old-reupload', { daysAgo: 9, code: 'not_in_mongo' });
+    await addRejected('too-young', { daysAgo: 3 });
+    await addRejected('already-gone', { daysAgo: 10, unpinned: 1 });
+    await addRejected('conflict', { daysAgo: 10, code: 'conflict' });
+    await addRejected('copied', { daysAgo: 10, state: 'copied' });
+    const pins = await db.getRejectedPinsForCleanup(7);
+    assert.deepEqual(pins.map(p => p.cid), ['old-story', 'old-reupload']);
+  });
+});
