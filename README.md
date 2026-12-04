@@ -111,6 +111,12 @@ MIGRATION_DELETE_AFTER_DAYS=7
 
 # Cleanup Settings
 CLEANUP_INVALID_RETENTION_DAYS=2
+# Pins the migrator rejected (S3 target) are unpinned at the daily cleanup once
+# this old AND the live player confirms their post no longer plays them
+# (expired story, failed encode, or replaced by a CID already in S3).
+CLEANUP_UNPIN_REJECTED=true
+CLEANUP_REJECTED_GRACE_DAYS=7
+PLAYER_API_URL=https://play.3speak.tv
 
 # Health Thresholds
 HEALTH_DISK_WARNING_PERCENT=80
