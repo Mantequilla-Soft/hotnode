@@ -47,7 +47,7 @@ router.get('/', async (req, res) => {
     
     // Get recent pins
     const recentPins = await db.all(`
-      SELECT * FROM pins
+      SELECT *, ${REPLACED_BY_SQL} FROM pins
       ORDER BY added_at DESC
       LIMIT 10
     `);

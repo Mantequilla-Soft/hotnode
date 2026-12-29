@@ -15,6 +15,16 @@ describe('rejectionLabel', () => {
     assert.equal(label({ s3_error_code: 'not_ready', notes: 'Unpinned (rejected by migrator): expired story (player shows the placeholder)' }), 'expired story');
     assert.equal(label({ s3_error_code: 'not_ready', notes: 'Unpinned (rejected by migrator): encoding failed (player shows the placeholder)' }), 'encoding failed');
   });
+  test('ignores an old failure message that mentions the same words', () => {
+    for (const text of ['encoding failed while reading source', 'expired story', 'replaced: post plays QmX']) {
+      assert.equal(label({ s3_error_code: 'not_in_mongo', notes: `S3 copy failed: unknown: ${text}` }), 'file not in Mongo');
+    }
+  });
+  test('a newer pin alone does not claim what the player plays', () => {
+    const { detail } = rejectionLabel({ s3_error_code: 'not_in_mongo', replaced_by: 'QmNew' });
+    assert.match(detail, /QmNew/);
+    assert.doesNotMatch(detail, /play/);
+  });
   test('claims no more than is known for a pin still here', () => {
     assert.equal(label({ s3_error_code: 'not_in_mongo', replaced_by: 'QmNew' }), 'replaced by newer file');
     assert.equal(label({ s3_error_code: 'not_in_mongo' }), 'file not in Mongo');
@@ -64,6 +74,10 @@ describe('pins queries', () => {
   test('replaced_by is the newer file, for rejected pins only', async () => {
     const rows = await db.all(`SELECT *, ${REPLACED_BY_SQL} FROM pins ORDER BY added_at`);
     assert.deepEqual(rows.map((r) => r.replaced_by), ['new', null, null, null, null]);
+  });
+  test('replaced_by includes a newer file that was itself rejected', async () => {
+    await db.run("UPDATE pins SET s3_state = 'rejected', s3_error_code = 'conflict' WHERE cid = 'new'");
+    assert.equal((await db.get(`SELECT ${REPLACED_BY_SQL} FROM pins WHERE cid = 'old'`)).replaced_by, 'new');
   });
   test('stats count held rejections apart from all of them', async () => {
     const s = await db.getPinStats();
