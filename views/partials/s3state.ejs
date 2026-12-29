@@ -6,6 +6,7 @@
   <span class="badge badge-s3-requested" title="Asked <%= d(pin.s3_requested_at) %>">requested</span>
 <% } else if (st === 'copied') { %>
   <span class="badge badge-s3-copied" title="<%= pin.s3_url || '' %>">✓ copied</span><br><small><%= d(pin.s3_copied_at) %></small>
+  <% if (pin.s3_error) { %><br><small><%= pin.s3_error %></small><% } %>
 <% } else if (st === 'archived') { %>
   <span class="badge badge-s3-archived" title="In S3, removed from this node: <%= pin.s3_url || '' %>">archived</span><br><small><%= d(pin.s3_archived_at) %></small>
 <% } else if (st === 'failed') { %>

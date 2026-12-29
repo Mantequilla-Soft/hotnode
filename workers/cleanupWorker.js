@@ -183,6 +183,24 @@ class CleanupWorker {
 
       for (const pin of pins) {
         try {
+          // The file may have been posted again since it was copied. If the
+          // migrator can't confirm every post has its S3 link, it stays.
+          if (s3On) {
+            let ready;
+            try {
+              ready = await s3.checkBeforeUnpin(pin);
+            } catch (error) {
+              errors.push(`${pin.cid}: kept, S3 check failed: ${error.message}`);
+              logger.warn(`Keeping ${pin.cid}: S3 check failed: ${error.message}`);
+              if (!error.status) break;   // the migrator is down: try the rest tomorrow
+              continue;
+            }
+            if (!ready.ok) {
+              logger.info(`Keeping dormant pin ${pin.cid}: ${ready.reason}`);
+              continue;
+            }
+          }
+
           // Unpin from hot node
           await this.ipfs.pinRm(pin.cid);
           

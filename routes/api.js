@@ -546,6 +546,13 @@ router.post('/pins/remove', requireAuth, async (req, res) => {
       if (!pin || pin.s3_state !== 'copied') {
         return res.status(409).json({ error: 'Not copied to S3', message: `The S3 copy isn't confirmed (${(pin && pin.s3_state) || 'not requested'}); migrate it first` });
       }
+      let ready;
+      try {
+        ready = await s3.checkBeforeUnpin(pin, { force: true });
+      } catch (error) {
+        return res.status(503).json({ error: 'S3 check failed', message: `Kept here: the migrator could not confirm the S3 copy (${error.message})` });
+      }
+      if (!ready.ok) return res.status(409).json({ error: 'Not ready to unpin', message: `Kept here: ${ready.reason}. Try again later.` });
     }
     
     // Unpin from IPFS
