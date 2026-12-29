@@ -19,11 +19,19 @@ const config = require('../utils/config');
  * "copied" is what lets cleanup unpin a pin (cleanupWorker.js). After the
  * unpin, the migrator flips the video to `archived` so the player goes
  * straight to S3; until then the player still falls back to S3 on its own.
+ *
+ * The same file can be posted again after it was copied. That new post has no
+ * S3 link until the CID is requested again, and the migrator won't archive a
+ * CID while any of its posts lacks one. So: checkBeforeUnpin() asks for the
+ * missing links while the file is still here, and archiveAfterUnpin() does the
+ * same for a pin that already left. The pin stays `copied` meanwhile, with
+ * s3_error_code = REPOST_NOT_COPIED and s3_attempts counting those requests.
  */
 
 const HOUR = 3600 * 1000;
 const MAX_ATTEMPTS = 5;                 // failed copies asked again, then an alert
 const STALE_REQUEST_HOURS = 6;          // no event this long: look the CID up
+const REPOST_NOT_COPIED = 'repost_not_copied';
 
 class S3Worker {
   constructor({ db = getDatabase(), client = getMigratorClient(), discord = getDiscordNotifier(), now = () => Date.now() } = {}) {
@@ -157,10 +165,77 @@ class S3Worker {
   }
 
   async markArchived(pin) {
-    await this.db.updatePin(pin.cid, { s3_state: 'archived', s3_archived_at: pin.s3_archived_at || this.iso() });
+    await this.db.updatePin(pin.cid, {
+      s3_state: 'archived', s3_archived_at: pin.s3_archived_at || this.iso(),
+      s3_error_code: null, s3_error: null, s3_retryable: null, s3_next_attempt_at: null,
+    });
   }
 
   // ------------------------------------------------------------ after unpin
+
+  /**
+   * May this copied pin leave the node? Only when every post that uses the
+   * file has its S3 link, or no post uses it any more. A post without one gets
+   * it requested here. Throws when the migrator can't answer: keep the pin.
+   * `force` (the admin's button) skips the wait between requests.
+   * → { ok, reason? }
+   */
+  async checkBeforeUnpin(pin, { force = false } = {}) {
+    const st = await this.client.cidState(pin.cid);
+    if (['copied', 'archived'].includes(st?.state) || st?.reason === 'not_in_mongo') return { ok: true };
+    if (st?.state === 'in_progress') return { ok: false, reason: 'a copy to S3 is still in progress' };
+    if (!st?.reason && st?.documents?.some((d) => d.kind === 'eligible')) {
+      await this.requestRepostCopy(pin, { force });
+      return { ok: false, reason: 'a newer post of the same file has no S3 link yet' };
+    }
+    return { ok: false, reason: `the migrator does not confirm the S3 copy (${st?.reason || st?.state || 'no answer'})` };
+  }
+
+  /**
+   * Ask the migrator to copy a file again for posts made after the first copy.
+   * Backs off 1 h, doubling; after MAX_ATTEMPTS it alerts once and stops
+   * asking. Success comes back as a `copied` event, which clears the count.
+   */
+  async requestRepostCopy(pin, { force = false } = {}) {
+    const counting = pin.s3_error_code === REPOST_NOT_COPIED;
+    const before = counting ? pin.s3_attempts || 0 : 0;
+    if (!force && counting) {
+      if (Date.parse(pin.s3_next_attempt_at) > this.now()) return;
+      if (before >= MAX_ATTEMPTS) { await this.waitADay(pin.cid); return; }
+    }
+    const attempts = before + 1;
+    // Recorded before asking: the `copied` event can arrive before the answer.
+    await this.db.updatePin(pin.cid, {
+      s3_error_code: REPOST_NOT_COPIED, s3_error: 'a newer post of the same file has no S3 link yet',
+      s3_attempts: attempts, s3_retryable: attempts < MAX_ATTEMPTS ? 1 : 0,
+      s3_next_attempt_at: this.iso(this.now() + HOUR * 2 ** (Math.min(attempts, MAX_ATTEMPTS) - 1)),
+    });
+    let outcome;
+    try {
+      const [answer] = await this.client.requestCids([pin.cid]);
+      outcome = answer?.status === 'rejected' ? `rejected: ${answer.reason}${answer.detail ? ` (${answer.detail})` : ''}` : answer?.status;
+      if (answer?.status === 'in_progress') {   // still working on the last one: not a new attempt
+        await this.db.run('UPDATE pins SET s3_attempts = ?, s3_retryable = 1 WHERE cid = ? AND s3_error_code = ?', [before, pin.cid, REPOST_NOT_COPIED]);
+        return;
+      }
+    } catch (e) {
+      outcome = e.message;
+    }
+    logger.info(`Asked for S3 links for newer posts of ${pin.cid} (attempt ${attempts}/${MAX_ATTEMPTS}): ${outcome}`);
+    if (attempts === MAX_ATTEMPTS) {
+      await this.discord.send(
+        '❌ A repost has no S3 link',
+        [`**CID:** ${pin.cid}`, `**Attempts:** ${attempts}`, `**Last answer:** ${outcome}`, '',
+          'The file is in S3, but a newer post of it does not point there. This was the last automatic request.'].join('\n'),
+        'red',
+      ).catch((e) => logger.error('Discord alert failed:', e.message));
+    }
+  }
+
+  /** Given up asking: only look again daily, in case someone fixed it. */
+  async waitADay(cid) {
+    await this.db.updatePin(cid, { s3_next_attempt_at: this.iso(this.now() + 24 * HOUR) });
+  }
 
   /** Ask for the flip to `archived`. A failure is retried by catchUp(); playback is unaffected meanwhile. */
   async archiveAfterUnpin(cid) {
@@ -170,7 +245,18 @@ class S3Worker {
       if (pin) await this.markArchived(pin);
       return true;
     } catch (e) {
-      logger.warn(`Archive flip for ${cid} failed (${e.code || e.message}); retried hourly`);
+      if (e.code === 'not_in_mongo') {
+        // No post uses this file any more, so there is nothing to flip.
+        const pin = await this.db.getPin(cid);
+        if (pin) await this.markArchived(pin);
+        logger.info(`No post uses ${cid} any more; archived without a flip`);
+        return true;
+      }
+      logger.warn(`Archive flip for ${cid} failed (${e.code || e.message}); retried later`);
+      if (e.code === 'not_copied') {
+        const pin = await this.db.getPin(cid);
+        if (pin) await this.requestRepostCopy(pin);
+      }
       return false;
     }
   }
@@ -190,6 +276,7 @@ class S3Worker {
       }
     }
     for (const pin of await this.db.getPinsToArchive()) {
+      if (Date.parse(pin.s3_next_attempt_at) > this.now()) continue;   // its repost was asked for; waiting
       if (await this.archiveAfterUnpin(pin.cid)) summary.archived++;
     }
     if (summary.checked || summary.archived) logger.info(`S3 catch-up: ${JSON.stringify(summary)}`);
@@ -229,4 +316,4 @@ function getS3Worker() {
   return instance;
 }
 
-module.exports = { S3Worker, getS3Worker, MAX_ATTEMPTS, STALE_REQUEST_HOURS };
+module.exports = { S3Worker, getS3Worker, MAX_ATTEMPTS, STALE_REQUEST_HOURS, REPOST_NOT_COPIED };

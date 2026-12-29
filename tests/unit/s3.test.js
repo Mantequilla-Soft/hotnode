@@ -11,7 +11,7 @@ stubModule('workers/syncLastServedWorker', { LAST_SYNC_OK_KEY: 'last_sync_ok' })
 const { Database } = require('../../utils/database');
 const { schema } = require('../../scripts/initDatabase');
 const { MigratorClient, missingSettings, sign, verifySignature } = require('../../utils/migrator');
-const { S3Worker, MAX_ATTEMPTS } = require('../../workers/s3Worker');
+const { S3Worker, MAX_ATTEMPTS, REPOST_NOT_COPIED } = require('../../workers/s3Worker');
 const { createS3CallbackRouter } = require('../../routes/s3Callback');
 
 const SECRET = 'h'.repeat(40);
@@ -40,7 +40,9 @@ beforeEach(async () => {
       this.requested.push(...cids);
       return this.answers ? this.answers(cids) : cids.map((cid) => ({ cid, status: 'queued', items: [1] }));
     },
+    archiveCode: null,
     async archive(cid) {
+      if (this.archiveCode) throw Object.assign(new Error(this.archiveCode), { status: 409, code: this.archiveCode });
       if (this.archiveFails) throw Object.assign(new Error('migrator unreachable'), { code: null });
       this.archived.push(cid);
       return { cid, archived: 1 };
@@ -250,6 +252,7 @@ describe('cleanup gate', () => {
     await db.setConfig('last_sync_ok', new Date().toISOString());
     await addPin(CID, { daysAgo: 60, s3_state: 'copied' });
     await addPin(CID2, { daysAgo: 60 });
+    client.states[CID] = { state: 'copied' };
     // Its S3 worker is the singleton: point it at this test's fakes.
     const { getS3Worker } = require('../../workers/s3Worker');
     Object.assign(getS3Worker(), { db, client, discord: worker.discord });
@@ -258,6 +261,105 @@ describe('cleanup gate', () => {
     assert.deepEqual(unpinned, [CID]);
     assert.deepEqual(client.archived, [CID]);
     assert.equal((await db.getPin(CID)).s3_state, 'archived');
+  });
+});
+
+const REPOSTED = { state: 'unknown', documents: [{ kind: 'copied' }, { kind: 'eligible' }] };
+
+describe('a file posted again after it was copied', () => {
+  test('already unpinned: asks for the missing link, and the copied event archives it', async () => {
+    await addPin(CID, { s3_state: 'copied', unpinned: 1, s3_attempts: 4 });   // 4 from before the first copy
+    client.archiveCode = 'not_copied';
+    assert.equal((await worker.catchUp()).archived, 0);
+    assert.deepEqual(client.requested, [CID]);
+    let pin = await db.getPin(CID);
+    assert.deepEqual([pin.s3_state, pin.s3_error_code, pin.s3_attempts], ['copied', REPOST_NOT_COPIED, 1]);
+    client.archiveCode = null;
+    await worker.handleEvent({ event: 'copied', cid: CID, s3_url: S3_URL });
+    pin = await db.getPin(CID);
+    assert.deepEqual([pin.s3_state, pin.s3_error_code, pin.s3_next_attempt_at], ['archived', null, null]);
+    assert.deepEqual(client.archived, [CID]);
+  });
+
+  test('a copied event that beats the answer is not undone', async () => {
+    await addPin(CID, { s3_state: 'copied', unpinned: 1 });
+    client.archiveCode = 'not_copied';
+    client.answers = async ([cid]) => {
+      client.archiveCode = null;
+      await worker.handleEvent({ event: 'copied', cid, s3_url: S3_URL });
+      return [{ cid, status: 'queued' }];
+    };
+    await worker.archiveAfterUnpin(CID);
+    const pin = await db.getPin(CID);
+    assert.deepEqual([pin.s3_state, pin.s3_error_code], ['archived', null]);
+  });
+
+  test('backs off, alerts once, stops asking, and still notices a later fix', async () => {
+    await addPin(CID, { s3_state: 'copied', unpinned: 1 });
+    client.archiveCode = 'not_copied';
+    client.answers = ([cid]) => [{ cid, status: 'rejected', reason: 'conflict' }];
+    for (let h = 0; h < 24 * 7; h++) { await worker.catchUp(); clock += 3600e3; }
+    assert.equal(client.requested.length, MAX_ATTEMPTS);
+    assert.equal(alerts.length, 1);
+    assert.match(alerts[0][1], /rejected: conflict/);
+    client.archiveCode = null;
+    clock += 24 * 3600e3;
+    assert.equal((await worker.catchUp()).archived, 1);
+  });
+
+  test('a request still in progress does not use up attempts', async () => {
+    await addPin(CID, { s3_state: 'copied', unpinned: 1 });
+    client.archiveCode = 'not_copied';
+    client.answers = ([cid]) => [{ cid, status: 'in_progress' }];
+    for (let h = 0; h < 48; h++) { await worker.catchUp(); clock += 3601e3; }
+    assert.equal((await db.getPin(CID)).s3_attempts, 0);
+    assert.equal(alerts.length, 0);
+  });
+
+  test('no post left: finished, not retried', async () => {
+    await addPin(CID, { s3_state: 'copied', unpinned: 1 });
+    client.archiveCode = 'not_in_mongo';
+    assert.equal((await worker.catchUp()).archived, 1);
+    assert.equal((await db.getPin(CID)).s3_state, 'archived');
+    assert.deepEqual(client.requested, []);
+  });
+
+  test('checkBeforeUnpin: only when every post is covered, or none is left', async () => {
+    await addPin(CID, { s3_state: 'copied' });
+    const check = async (st) => { client.states[CID] = st; return (await worker.checkBeforeUnpin(await db.getPin(CID))).ok; };
+    assert.equal(await check({ state: 'copied' }), true);
+    assert.equal(await check({ state: 'archived' }), true);
+    assert.equal(await check({ state: 'unknown', reason: 'not_in_mongo', documents: [] }), true);
+    assert.equal(await check({ state: 'in_progress', documents: [{ kind: 'eligible' }] }), false);
+    assert.equal(await check({ state: 'unknown', reason: 'conflict', documents: [{ kind: 'conflict' }, { kind: 'eligible' }] }), false);
+    assert.equal(await check({ state: 'unknown', reason: 'not_ready', documents: [] }), false);
+    assert.equal(await check(undefined), false);
+    assert.deepEqual(client.requested, []);
+    assert.equal(await check(REPOSTED), false);
+    assert.deepEqual(client.requested, [CID]);
+  });
+
+  test('cleanup keeps a reposted file, and everything when the migrator is down', async () => {
+    const { getCleanupWorker } = loadFresh('workers/cleanupWorker');
+    const cleanup = getCleanupWorker();
+    const unpinned = [];
+    cleanup.db = db;
+    cleanup.ipfs = { async pinRm(cid) { unpinned.push(cid); } };
+    await db.setConfig('last_sync_ok', new Date().toISOString());
+    await addPin(CID, { daysAgo: 61, s3_state: 'copied' });
+    await addPin(CID2, { daysAgo: 60, s3_state: 'copied' });
+    const { getS3Worker } = require('../../workers/s3Worker');
+    Object.assign(getS3Worker(), { db, client, discord: worker.discord });
+    const cidState = client.cidState;
+    client.cidState = async () => { throw new Error('migrator unreachable'); };
+    let r = await cleanup.unpinDormantContent();
+    assert.deepEqual([r.unpinned, r.errors.length, unpinned.length], [0, 1, 0]);
+    client.cidState = cidState;
+    client.states = { [CID]: REPOSTED, [CID2]: { state: 'copied' } };
+    r = await cleanup.unpinDormantContent();
+    assert.deepEqual(unpinned, [CID2]);
+    assert.equal((await db.getPin(CID)).unpinned, 0);
+    assert.deepEqual(client.requested, [CID]);
   });
 });
 
