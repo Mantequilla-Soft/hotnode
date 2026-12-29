@@ -6,6 +6,7 @@ const logger = require('../utils/logger');
 const config = require('../utils/config');
 const { getThresholds, isPaused } = require('../utils/capacity');
 const { requireAuth } = require('../utils/auth');
+const { s3FilterSql, REPLACED_BY_SQL } = require('../utils/s3Labels');
 
 /**
  * Admin Dashboard Routes
@@ -92,7 +93,8 @@ router.get('/pins', async (req, res) => {
     const limit = 50;
     const offset = (parseInt(page, 10) - 1) * limit;
     
-    let sql = 'SELECT * FROM pins WHERE 1=1';
+    const s3Filter = s3FilterSql(s3);
+    let sql = `SELECT *, ${REPLACED_BY_SQL} FROM pins WHERE 1=1`;
     const params = [];
     
     if (status) {
@@ -105,10 +107,8 @@ router.get('/pins', async (req, res) => {
       sql += ' AND (cid LIKE ? OR owner LIKE ? OR permlink LIKE ? OR embed_url LIKE ?)';
       params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
     }
-    if (s3) {
-      sql += s3 === 'none' ? ' AND s3_state IS NULL' : ' AND s3_state = ?';
-      if (s3 !== 'none') params.push(s3);
-    }
+    sql += s3Filter.sql;
+    params.push(...s3Filter.params);
     
     sql += ' ORDER BY added_at DESC LIMIT ? OFFSET ?';
     params.push(limit, offset);
@@ -126,10 +126,8 @@ router.get('/pins', async (req, res) => {
       countSql += ' AND (cid LIKE ? OR owner LIKE ? OR permlink LIKE ? OR embed_url LIKE ?)';
       countParams.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
     }
-    if (s3) {
-      countSql += s3 === 'none' ? ' AND s3_state IS NULL' : ' AND s3_state = ?';
-      if (s3 !== 'none') countParams.push(s3);
-    }
+    countSql += s3Filter.sql;
+    countParams.push(...s3Filter.params);
     
     const countResult = await db.get(countSql, countParams);
     const totalPins = countResult.count;

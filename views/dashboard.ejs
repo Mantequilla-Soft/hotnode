@@ -85,12 +85,18 @@
 
     <% if (target === 's3') { %>
     <div class="card s3-summary">
-      <strong>S3 copies (through the migrator):</strong>
+      <% const copied = pinStats.s3_copied || 0, archived = pinStats.s3_archived || 0; %>
+      <strong>In S3:</strong>
+      <a href="/pins?s3=in_s3"><%= (copied + archived).toLocaleString('en-US') %> videos</a>
+      (<a href="/pins?s3=copied" title="In S3. Cleanup removes it from this node once nobody is watching."><%= copied.toLocaleString('en-US') %> copied</a> +
+      <a href="/pins?s3=archived" title="In S3 and removed from this node."><%= archived.toLocaleString('en-US') %> archived</a>)
+      <br>
+      <strong>Not in S3:</strong>
       <a href="/pins?s3=requested"><%= pinStats.s3_requested || 0 %> requested</a> ·
-      <a href="/pins?s3=copied"><%= pinStats.s3_copied || 0 %> copied</a> ·
-      <a href="/pins?s3=archived"><%= pinStats.s3_archived || 0 %> archived</a> ·
       <a href="/pins?s3=failed" class="<%= pinStats.s3_failed ? 'text-danger' : '' %>"><%= pinStats.s3_failed || 0 %> failed</a> ·
-      <a href="/pins?s3=rejected"><%= pinStats.s3_rejected || 0 %> rejected</a>
+      <a href="/pins?s3=rejected_held"><%= pinStats.s3_rejected_held || 0 %> rejected, still here</a>
+      <small class="text-muted">(<a href="/pins?s3=rejected"><%= pinStats.s3_rejected || 0 %> rejected all-time</a>)</small>
+      <p class="text-muted" style="margin: 0.5rem 0 0; font-size: 0.9rem;">Copied videos become archived when they are removed from this node, so each video is counted once. Rejected files are mostly expired stories and old files that a newer upload replaced.</p>
     </div>
     <% } %>
 

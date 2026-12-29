@@ -64,7 +64,7 @@
           <label>S3 copy:</label>
           <select name="s3">
             <option value="">All</option>
-            <% [['none', 'Not yet'], ['requested', 'Requested'], ['copied', 'Copied'], ['archived', 'Archived'], ['failed', 'Failed'], ['rejected', 'Rejected']].forEach(([v, label]) => { %>
+            <% [['none', 'Not yet'], ['requested', 'Requested'], ['in_s3', 'In S3 (all)'], ['copied', 'In S3, copied'], ['archived', 'In S3, archived'], ['failed', 'Failed'], ['rejected_held', 'Rejected, still here'], ['rejected', 'Rejected (all)']].forEach(([v, label]) => { %>
               <option value="<%= v %>" <%= filters.s3 === v ? 'selected' : '' %>><%= label %></option>
             <% }) %>
           </select>
