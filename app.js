@@ -77,6 +77,7 @@ app.set('views', path.join(__dirname, 'views'));
 
 // Make config available to views
 app.locals.config = config;
+app.locals.rejectionLabel = require('./utils/s3Labels').rejectionLabel;
 
 // Routes
 app.use('/health', healthRoutes);

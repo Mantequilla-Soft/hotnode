@@ -7,12 +7,14 @@
 <% } else if (st === 'copied') { %>
   <span class="badge badge-s3-copied" title="<%= pin.s3_url || '' %>">✓ copied</span><br><small><%= d(pin.s3_copied_at) %></small>
 <% } else if (st === 'archived') { %>
-  <span class="badge badge-s3-archived" title="Plays from S3 only: <%= pin.s3_url || '' %>">archived</span><br><small><%= d(pin.s3_archived_at) %></small>
+  <span class="badge badge-s3-archived" title="In S3, removed from this node: <%= pin.s3_url || '' %>">archived</span><br><small><%= d(pin.s3_archived_at) %></small>
 <% } else if (st === 'failed') { %>
   <span class="badge badge-s3-failed" title="<%= pin.s3_error || '' %>">failed: <%= pin.s3_error_code %></span>
   <br><small><%= pin.s3_retryable ? `retry after ${d(pin.s3_next_attempt_at)}` : 'not retried automatically' %></small>
 <% } else if (st === 'rejected') { %>
-  <span class="badge badge-s3-rejected" title="<%= pin.s3_error || '' %>">rejected: <%= pin.s3_error_code %></span>
+  <% const why = rejectionLabel(pin); %>
+  <span class="badge badge-s3-rejected" title="<%= why.detail %>">not copied: <%= why.label %></span>
+  <% if (why.detail) { %><br><small><%= why.detail %></small><% } %>
 <% } else { %>
   <span class="badge"><%= st %></span>
 <% } %>

@@ -215,7 +215,8 @@ class Database {
         SUM(CASE WHEN s3_state = 'copied' THEN 1 ELSE 0 END) as s3_copied,
         SUM(CASE WHEN s3_state = 'archived' THEN 1 ELSE 0 END) as s3_archived,
         SUM(CASE WHEN s3_state = 'failed' THEN 1 ELSE 0 END) as s3_failed,
-        SUM(CASE WHEN s3_state = 'rejected' THEN 1 ELSE 0 END) as s3_rejected
+        SUM(CASE WHEN s3_state = 'rejected' THEN 1 ELSE 0 END) as s3_rejected,
+        SUM(CASE WHEN s3_state = 'rejected' AND unpinned = 0 THEN 1 ELSE 0 END) as s3_rejected_held
       FROM pins
     `;
     return this.get(sql);
