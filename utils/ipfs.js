@@ -59,14 +59,53 @@ class IPFSClient {
   }
 
   /**
-   * Get cumulative size of a CID (including all children)
+   * Get DAG statistics. dag/stat works for every CID type; newer kubo
+   * removed object/stat. kubo may stream progress lines before the
+   * summary, so the last line that carries TotalSize is the answer.
+   */
+  async dagStat(cid) {
+    try {
+      const response = await axios.post(
+        `${this.apiUrl}/api/v0/dag/stat`,
+        null,
+        {
+          params: { arg: cid, progress: false },
+          timeout: this.timeout,
+          responseType: 'text'
+        }
+      );
+      const text = typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
+      for (const line of text.trim().split('\n').reverse()) {
+        try {
+          const obj = JSON.parse(line);
+          if (obj.TotalSize !== undefined) return { Size: obj.TotalSize, NumBlocks: obj.UniqueBlocks };
+        } catch (e) {
+          // not a JSON line
+        }
+      }
+      return {};
+    } catch (error) {
+      throw new Error(`IPFS dag stat failed for ${cid}: ${error.message}`);
+    }
+  }
+
+  /**
+   * Get cumulative size of a CID (including all children): dag/stat first,
+   * object/stat for kubo versions without dag/stat.
    */
   async getCIDSize(cid) {
+    let dagError = null;
+    try {
+      const stat = await this.dagStat(cid);
+      if (stat.Size) return stat.Size;
+    } catch (error) {
+      dagError = error;
+    }
     try {
       const stat = await this.objectStat(cid);
       return stat.CumulativeSize || stat.BlockSize || 0;
     } catch (error) {
-      console.error(`Failed to get size for CID ${cid}:`, error.message);
+      console.error(`Failed to get size for CID ${cid}:`, dagError ? `${dagError.message}; ${error.message}` : error.message);
       return 0;
     }
   }
