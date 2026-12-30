@@ -1173,7 +1173,7 @@ router.get('/stats/cleanup/:days', async (req, res) => {
 /**
  * Get recent events
  */
-router.get('/events', async (req, res) => {
+router.get('/events', requireAuth, async (req, res) => {
   try {
     const { limit = 50, type } = req.query;
     const db = getDatabase();
@@ -1195,7 +1195,7 @@ router.get('/events', async (req, res) => {
 /**
  * Get GC logs
  */
-router.get('/gc/logs', async (req, res) => {
+router.get('/gc/logs', requireAuth, async (req, res) => {
   try {
     const { limit = 10 } = req.query;
     const db = getDatabase();
@@ -1212,7 +1212,7 @@ router.get('/gc/logs', async (req, res) => {
 /**
  * Get recent log lines from combined.log
  */
-router.get('/logs/recent', async (req, res) => {
+router.get('/logs/recent', requireAuth, async (req, res) => {
   try {
     const { lines = 50 } = req.query;
     const fs = require('fs');
