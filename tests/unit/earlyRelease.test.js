@@ -1,0 +1,130 @@
+const { test, describe, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
+const { stubModule, loadFresh } = require('./helpers');
+
+stubModule('workers/syncLastServedWorker', { LAST_SYNC_OK_KEY: 'last_sync_ok' });
+let s3;
+stubModule('workers/s3Worker', { getS3Worker: () => s3 });
+const { getCleanupWorker } = loadFresh('workers/cleanupWorker');
+
+// StorageMax is 100 bytes, so bytes and percent are the same number.
+let worker, repoSize, removed, alerts, events, query, pins, archived, stats;
+
+beforeEach(() => {
+  repoSize = 52;
+  removed = []; alerts = []; events = []; archived = []; query = null; stats = null;
+  pins = [1, 2, 3, 4, 5].map((n) => ({ cid: `Qm${n}`, size_bytes: 3 }));
+  s3 = {
+    on: true,
+    isOn: async () => s3.on,
+    checkBeforeUnpin: async () => ({ ok: true }),
+    archiveAfterUnpin: async (cid) => archived.push(cid)
+  };
+  worker = getCleanupWorker();
+  worker.dormantAfterDays = 7;
+  worker.db = {
+    config: { last_sync_ok: new Date().toISOString() },
+    async getConfig(k) { return this.config[k] ?? null; },
+    async setConfig(k, v) { this.config[k] = v; },
+    async getDormantPinsForCleanup(...args) { query = args; return pins; },
+    async updatePin() {},
+    async insertGCLog() {},
+    async logEvent(e) { events.push(e); },
+    async updateCleanupStats(day, s) { stats = s; }
+  };
+  worker.ipfs = {
+    pinned: 0,
+    async repoStat() { return { RepoSize: String(repoSize), StorageMax: '100' }; },
+    async pinRm(cid) { removed.push(cid); this.pinned += pins.find((p) => p.cid === cid).size_bytes; },
+    async repoGC() { repoSize -= this.pinned; this.pinned = 0; }
+  };
+  worker.discord = { notifyGCComplete: async () => {}, notifyEarlyRelease: async (r) => alerts.push(r) };
+});
+
+describe('releaseEarlyIfFull', () => {
+  test('below the limit: nothing happens', async () => {
+    repoSize = 49;
+    const r = await worker.releaseEarlyIfFull();
+    assert.equal(r.triggered, false);
+    assert.deepEqual([removed, alerts, events, query], [[], [], [], null]);
+  });
+
+  test('at the limit: triggers', async () => {
+    repoSize = 50;
+    assert.equal((await worker.releaseEarlyIfFull()).triggered, true);
+  });
+
+  test('releases in order and stops once the target is reached', async () => {
+    const r = await worker.releaseEarlyIfFull();   // 52 -> 45: needs 7, so three pins of 3
+    assert.deepEqual(removed, ['Qm1', 'Qm2', 'Qm3']);
+    assert.deepEqual(archived, removed);
+    assert.equal(r.percentBefore, 52);
+    assert.equal(r.percentAfter, 43);
+    assert.equal(alerts.length, 1);
+    assert.equal(events[0].event_type, 'early_release');
+    assert.equal(events[0].severity, 'info');
+  });
+
+  test('asks only for copied, dormant pins over the early minimum age', async () => {
+    await worker.releaseEarlyIfFull();
+    assert.deepEqual(query, [10, 7, { requireS3: true }]);
+    worker.db.config.early_release_min_age_days = '14';
+    repoSize = 60;
+    await worker.releaseEarlyIfFull();
+    assert.equal(query[0], 14);
+  });
+
+  test('a pin the migrator does not confirm stays and does not count', async () => {
+    s3.checkBeforeUnpin = async (p) => (p.cid === 'Qm1' ? { ok: false, reason: 'no' } : { ok: true });
+    await worker.releaseEarlyIfFull();
+    assert.deepEqual(removed, ['Qm2', 'Qm3', 'Qm4']);
+  });
+
+  test('not enough eligible videos: warns that it is still full', async () => {
+    pins = pins.slice(0, 0);
+    const r = await worker.releaseEarlyIfFull();
+    assert.equal(r.percentAfter, 52);
+    assert.equal(r.gcRuns, 0);
+    assert.equal(alerts.length, 1);
+    assert.equal(events[0].severity, 'warning');
+  });
+
+  test('supernode target or stale view data: releases nothing, but alerts', async () => {
+    s3.on = false;
+    assert.match((await worker.releaseEarlyIfFull()).errors[0], /S3 migration target/);
+    s3.on = true;
+    worker.db.config.last_sync_ok = null;
+    assert.match((await worker.releaseEarlyIfFull()).errors[0], /last-served sync/);
+    assert.deepEqual(removed, []);
+    assert.equal(alerts.length, 2);
+  });
+
+  test('failures are reported, never thrown', async () => {
+    worker.ipfs.repoGC = async () => { throw new Error('gc lock'); };
+    worker.discord.notifyEarlyRelease = async () => { throw new Error('webhook'); };
+    const r = await worker.releaseEarlyIfFull();
+    assert.match(r.errors[0], /gc lock/);
+    assert.equal(r.unpinned, 3);
+    worker.ipfs.repoStat = async () => { throw new Error('down'); };
+    assert.equal((await worker.releaseEarlyIfFull()).triggered, false);
+  });
+});
+
+describe('run', () => {
+  test('early release runs after the normal cleanup and is counted in the stats', async () => {
+    worker.unpinDormantContent = async () => ({ unpinned: 1, bytesFreed: 5, errors: [] });
+    worker.cleanupInvalidContent = async () => ({ cleaned: 0, bytesFreed: 0, errors: [] });
+    worker.unpinDeadRejectedContent = async () => ({ unpinned: 0, bytesFreed: 0, errors: [] });
+    worker.checkOverduePins = async () => ({ overdue: 0 });
+    try {
+      const s = await worker.run();
+      assert.equal(s.released_early, 3);
+      assert.equal(stats.migrated_pins_unpinned, 4);
+      assert.equal(stats.bytes_freed_migrated, 14);
+      assert.equal(stats.gc_runs, 2);
+      assert.equal(stats.gc_bytes_freed, 9);
+    } finally {
+      for (const m of ['unpinDormantContent', 'cleanupInvalidContent', 'unpinDeadRejectedContent', 'checkOverduePins']) delete worker[m];
+    }
+  });
+});

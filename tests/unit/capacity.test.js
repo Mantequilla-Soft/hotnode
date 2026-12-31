@@ -16,7 +16,8 @@ beforeEach(() => {
 
 const valid = {
   stop_percent: 80, resume_percent: 75, overdue_alert_percent: 30,
-  disk_warning_percent: 80, disk_critical_percent: 90
+  disk_warning_percent: 80, disk_critical_percent: 90,
+  early_release_percent: 50, early_release_target_percent: 45, early_release_min_age_days: 10
 };
 
 describe('getThresholds', () => {
@@ -44,6 +45,12 @@ describe('validateThresholds', () => {
 
   test('warning must be below critical', () => {
     assert.match(capacity.validateThresholds({ ...valid, disk_warning_percent: 95 }), /Warning/);
+  });
+
+  test('early release target must be below its trigger, and the trigger below stop', () => {
+    assert.match(capacity.validateThresholds({ ...valid, early_release_target_percent: 50 }), /target/);
+    assert.match(capacity.validateThresholds({ ...valid, early_release_percent: 80 }), /stop percent/);
+    assert.ok(capacity.validateThresholds({ ...valid, early_release_min_age_days: 0 }));
   });
 
   test('rejects out-of-range and non-integer values', () => {

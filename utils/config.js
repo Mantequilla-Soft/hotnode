@@ -179,9 +179,15 @@ const config = {
     // Ingestion cutoff: at capacity_stop_percent GET /health reports
     // enabled=false so the Traffic Director stops routing uploads here; it
     // resumes below capacity_resume_percent. These are the defaults; the
-    // Settings page overrides all five thresholds (see utils/capacity.js).
+    // Settings page overrides all of these thresholds (see utils/capacity.js).
     capacity_stop_percent: optionalInt('HEALTH_CAPACITY_STOP_PERCENT', 80),
-    capacity_resume_percent: optionalInt('HEALTH_CAPACITY_RESUME_PERCENT', 75)
+    capacity_resume_percent: optionalInt('HEALTH_CAPACITY_RESUME_PERCENT', 75),
+    // Early release: when the repo is still at least this full after the daily
+    // cleanup, videos younger than RETENTION_MIN_AGE_DAYS go too, oldest
+    // first, until usage is down to the target. Never below the minimum age.
+    early_release_percent: optionalInt('HEALTH_EARLY_RELEASE_PERCENT', 50),
+    early_release_target_percent: optionalInt('HEALTH_EARLY_RELEASE_TARGET_PERCENT', 45),
+    early_release_min_age_days: optionalInt('HEALTH_EARLY_RELEASE_MIN_AGE_DAYS', 10)
   },
   
   logging: {

@@ -4,7 +4,7 @@ const logger = require('./logger');
 /**
  * Repo capacity thresholds and the automatic ingestion cutoff.
  *
- * Every threshold is a percent of RepoSize / StorageMax. Defaults come from
+ * Every *_percent is a percent of RepoSize / StorageMax. Defaults come from
  * .env (config.health); the Settings page overrides them in the DB config
  * table, so they can be changed without a restart.
  *
@@ -13,6 +13,9 @@ const logger = require('./logger');
  * comes back only when usage falls below resume_percent, so it doesn't flap
  * at the line. This is separate from the manual Enable/Disable toggle:
  * dropping below resume never re-enables a node someone switched off.
+ *
+ * Early release (early_release_*) is the step before that: the daily cleanup
+ * lets videos go before their normal minimum age. See CleanupWorker.
  */
 
 const THRESHOLD_KEYS = {
@@ -20,7 +23,10 @@ const THRESHOLD_KEYS = {
   resume_percent: 'capacity_resume_percent',
   overdue_alert_percent: 'overdue_alert_repo_percent',
   disk_warning_percent: 'disk_warning_percent',
-  disk_critical_percent: 'disk_critical_percent'
+  disk_critical_percent: 'disk_critical_percent',
+  early_release_percent: 'early_release_percent',
+  early_release_target_percent: 'early_release_target_percent',
+  early_release_min_age_days: 'early_release_min_age_days'
 };
 
 const PAUSED_KEY = 'capacity_paused';
@@ -31,7 +37,10 @@ function defaults() {
     resume_percent: config.health.capacity_resume_percent,
     overdue_alert_percent: config.health.overdue_alert_repo_percent,
     disk_warning_percent: config.health.disk_warning_percent,
-    disk_critical_percent: config.health.disk_critical_percent
+    disk_critical_percent: config.health.disk_critical_percent,
+    early_release_percent: config.health.early_release_percent,
+    early_release_target_percent: config.health.early_release_target_percent,
+    early_release_min_age_days: config.health.early_release_min_age_days
   };
 }
 
@@ -67,6 +76,12 @@ function validateThresholds(t) {
   }
   if (Number(t.disk_warning_percent) >= Number(t.disk_critical_percent)) {
     return 'Warning percent must be lower than the critical percent';
+  }
+  if (Number(t.early_release_target_percent) >= Number(t.early_release_percent)) {
+    return 'Early release target must be lower than the early release percent';
+  }
+  if (Number(t.early_release_percent) >= Number(t.stop_percent)) {
+    return 'Early release percent must be lower than the stop percent';
   }
   return null;
 }

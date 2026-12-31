@@ -322,7 +322,7 @@ router.post('/settings/capacity', requireAuth, async (req, res) => {
     await db.logEvent({
       event_type: 'config_change',
       severity: 'info',
-      message: `Capacity thresholds updated: stop ${thresholds.stop_percent}%, resume ${thresholds.resume_percent}%`,
+      message: `Capacity thresholds updated: stop ${thresholds.stop_percent}%, resume ${thresholds.resume_percent}%, early release ${thresholds.early_release_percent}% -> ${thresholds.early_release_target_percent}% (min ${thresholds.early_release_min_age_days} days)`,
       metadata: thresholds
     });
     logger.info('Capacity thresholds updated:', thresholds);

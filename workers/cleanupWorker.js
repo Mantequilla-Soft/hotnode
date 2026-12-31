@@ -154,20 +154,15 @@ class CleanupWorker {
    */
   async unpinDormantContent() {
     try {
-      const lastSyncOk = await this.db.getConfig(LAST_SYNC_OK_KEY);
-      const syncAgeHours = lastSyncOk ? (Date.now() - new Date(lastSyncOk).getTime()) / 3600000 : Infinity;
-      if (!(syncAgeHours <= this.maxSyncAgeHours)) {
-        const msg = lastSyncOk
-          ? `Last clean last-served sync was ${syncAgeHours.toFixed(1)}h ago (max ${this.maxSyncAgeHours}h)`
-          : 'No clean last-served sync has completed yet';
-        logger.warn(`Skipping dormant unpin: ${msg}`);
-        return { unpinned: 0, bytesFreed: 0, errors: [`Dormant unpin skipped: ${msg}`] };
+      const stale = await this.staleSyncReason();
+      if (stale) {
+        logger.warn(`Skipping dormant unpin: ${stale}`);
+        return { unpinned: 0, bytesFreed: 0, errors: [`Dormant unpin skipped: ${stale}`] };
       }
 
       // S3 target: a pin goes only once the migrator confirmed its S3 copy,
       // and the video is then flipped to `archived` (straight to S3).
-      const s3 = getS3Worker();
-      const s3On = await s3.isOn();
+      const s3On = await getS3Worker().isOn();
       const pins = await this.db.getDormantPinsForCleanup(this.minAgeDays, this.dormantAfterDays, { requireS3: s3On });
 
       if (pins.length === 0) {
@@ -176,55 +171,163 @@ class CleanupWorker {
       }
 
       logger.info(`Found ${pins.length} dormant pins to unpin`);
-
-      let unpinned = 0;
-      let bytesFreed = 0;
-      const errors = [];
-
-      for (const pin of pins) {
-        try {
-          // The file may have been posted again since it was copied. If the
-          // migrator can't confirm every post has its S3 link, it stays.
-          if (s3On) {
-            let ready;
-            try {
-              ready = await s3.checkBeforeUnpin(pin);
-            } catch (error) {
-              errors.push(`${pin.cid}: kept, S3 check failed: ${error.message}`);
-              logger.warn(`Keeping ${pin.cid}: S3 check failed: ${error.message}`);
-              if (!error.status) break;   // the migrator is down: try the rest tomorrow
-              continue;
-            }
-            if (!ready.ok) {
-              logger.info(`Keeping dormant pin ${pin.cid}: ${ready.reason}`);
-              continue;
-            }
-          }
-
-          // Unpin from hot node
-          await this.ipfs.pinRm(pin.cid);
-          
-          // Update database
-          await this.db.updatePin(pin.cid, {
-            unpinned: 1,
-            unpinned_at: new Date().toISOString()
-          });
-
-          unpinned++;
-          bytesFreed += pin.size_bytes || 0;
-          logger.info(`Unpinned dormant: ${pin.cid} (owner=${pin.owner || 'unknown'})`);
-          if (s3On) await s3.archiveAfterUnpin(pin.cid);
-        } catch (error) {
-          errors.push(`${pin.cid}: ${error.message}`);
-          logger.error(`Failed to unpin ${pin.cid}:`, error.message);
-        }
-      }
-
-      logger.info(`Unpinned ${unpinned} dormant pins, freed ${bytesFreed} bytes`);
-      return { unpinned, bytesFreed, errors };
+      const result = await this.unpinDormantPins(pins, { s3On });
+      logger.info(`Unpinned ${result.unpinned} dormant pins, freed ${result.bytesFreed} bytes`);
+      return result;
     } catch (error) {
       logger.error('Failed to unpin dormant content:', error);
       throw error;
+    }
+  }
+
+  /** Why last_served_at can't be trusted right now, or null when it can. */
+  async staleSyncReason() {
+    const lastSyncOk = await this.db.getConfig(LAST_SYNC_OK_KEY);
+    const syncAgeHours = lastSyncOk ? (Date.now() - new Date(lastSyncOk).getTime()) / 3600000 : Infinity;
+    if (syncAgeHours <= this.maxSyncAgeHours) return null;
+    return lastSyncOk
+      ? `Last clean last-served sync was ${syncAgeHours.toFixed(1)}h ago (max ${this.maxSyncAgeHours}h)`
+      : 'No clean last-served sync has completed yet';
+  }
+
+  /**
+   * Unpin the given dormant pins in order, stopping once `maxBytes` have been
+   * let go (default: all of them).
+   */
+  async unpinDormantPins(pins, { s3On, maxBytes = Infinity }) {
+    const s3 = getS3Worker();
+    let unpinned = 0;
+    let bytesFreed = 0;
+    const errors = [];
+
+    for (const pin of pins) {
+      if (bytesFreed >= maxBytes) break;
+      try {
+        // The file may have been posted again since it was copied. If the
+        // migrator can't confirm every post has its S3 link, it stays.
+        if (s3On) {
+          let ready;
+          try {
+            ready = await s3.checkBeforeUnpin(pin);
+          } catch (error) {
+            errors.push(`${pin.cid}: kept, S3 check failed: ${error.message}`);
+            logger.warn(`Keeping ${pin.cid}: S3 check failed: ${error.message}`);
+            if (!error.status) break;   // the migrator is down: try the rest tomorrow
+            continue;
+          }
+          if (!ready.ok) {
+            logger.info(`Keeping dormant pin ${pin.cid}: ${ready.reason}`);
+            continue;
+          }
+        }
+
+        // Unpin from hot node
+        await this.ipfs.pinRm(pin.cid);
+
+        // Update database
+        await this.db.updatePin(pin.cid, {
+          unpinned: 1,
+          unpinned_at: new Date().toISOString()
+        });
+
+        unpinned++;
+        bytesFreed += pin.size_bytes || 0;
+        logger.info(`Unpinned dormant: ${pin.cid} (owner=${pin.owner || 'unknown'})`);
+        if (s3On) await s3.archiveAfterUnpin(pin.cid);
+      } catch (error) {
+        errors.push(`${pin.cid}: ${error.message}`);
+        logger.error(`Failed to unpin ${pin.cid}:`, error.message);
+      }
+    }
+
+    return { unpinned, bytesFreed, errors };
+  }
+
+  /**
+   * Early release: if the repo is still at early_release_percent or more once
+   * the normal cleanup and GC are done, let copied, dormant videos go before
+   * minAgeDays, oldest first, until usage should be down to
+   * early_release_target_percent. Nothing younger than
+   * early_release_min_age_days goes, and the S3-copy and dormancy checks are
+   * the same as for the normal cleanup.
+   *
+   * S3 target only: with the supernode target nothing proves a young video
+   * has another copy.
+   *
+   * Never throws: a failure here must not lose the rest of the run's summary.
+   */
+  async releaseEarlyIfFull() {
+    const result = {
+      triggered: false, unpinned: 0, bytesFreed: 0,
+      gcRuns: 0, gcFreed: 0, gcDuration: 0,
+      percentBefore: null, percentAfter: null, errors: []
+    };
+    let thresholds;
+    try {
+      const stat = await this.ipfs.repoStat();
+      const repoSize = parseInt(stat.RepoSize || 0, 10);
+      const storageMax = parseInt(stat.StorageMax || 0, 10);
+      if (!(storageMax > 0)) {
+        result.errors.push('Early release skipped: repo usage could not be read');
+        return result;
+      }
+
+      thresholds = await getThresholds(this.db);
+      const percentOf = (bytes) => Math.round((bytes / storageMax) * 1000) / 10;
+      result.percentBefore = result.percentAfter = percentOf(repoSize);
+      if (repoSize < (storageMax * thresholds.early_release_percent) / 100) return result;
+
+      result.triggered = true;
+      const bytesToFree = repoSize - (storageMax * thresholds.early_release_target_percent) / 100;
+      logger.warn(`Repo at ${result.percentBefore}% (early release from ${thresholds.early_release_percent}%): need to free ${Math.round(bytesToFree)} bytes`);
+
+      const stale = await this.staleSyncReason();
+      if (stale) {
+        result.errors.push(`Early release skipped: ${stale}`);
+      } else if (!(await getS3Worker().isOn())) {
+        result.errors.push('Early release skipped: it needs the S3 migration target');
+      } else {
+        const pins = await this.db.getDormantPinsForCleanup(
+          thresholds.early_release_min_age_days, this.dormantAfterDays, { requireS3: true }
+        );
+        const released = await this.unpinDormantPins(pins, { s3On: true, maxBytes: bytesToFree });
+        result.unpinned = released.unpinned;
+        result.bytesFreed = released.bytesFreed;
+        result.errors.push(...released.errors);
+
+        if (released.unpinned > 0) {
+          const gc = await this.runGarbageCollection();
+          result.gcRuns = 1;
+          result.gcFreed = gc.freed;
+          result.gcDuration = gc.duration;
+          result.percentAfter = percentOf(parseInt(gc.sizeAfter, 10));
+        }
+      }
+    } catch (error) {
+      logger.error('Early release failed:', error);
+      result.errors.push(`Early release failed: ${error.message}`);
+    }
+
+    if (result.triggered) await this.reportEarlyRelease(result, thresholds);
+    return result;
+  }
+
+  async reportEarlyRelease(result, thresholds) {
+    const stillFull = result.percentAfter >= thresholds.early_release_percent;
+    try {
+      await this.db.logEvent({
+        event_type: 'early_release',
+        severity: stillFull || result.errors.length > 0 ? 'warning' : 'info',
+        message: `Early release: ${result.unpinned} videos let go early (${(result.bytesFreed / (1024 * 1024 * 1024)).toFixed(2)} GB), repo ${result.percentBefore}% -> ${result.percentAfter}%`,
+        metadata: { ...result, early_release_percent: thresholds.early_release_percent, early_release_target_percent: thresholds.early_release_target_percent, early_release_min_age_days: thresholds.early_release_min_age_days }
+      });
+    } catch (error) {
+      logger.error('Failed to log early release event:', error);
+    }
+    try {
+      await this.discord.notifyEarlyRelease(result, thresholds);
+    } catch (error) {
+      logger.error('Early release notification failed:', error);
     }
   }
 
@@ -402,6 +505,8 @@ class CleanupWorker {
       bytes_freed_rejected: 0,
       gc_freed_bytes: 0,
       gc_duration: 0,
+      released_early: 0,
+      bytes_freed_early: 0,
       overdue_pins: 0,
       errors: []
     };
@@ -434,6 +539,15 @@ class CleanupWorker {
       summary.gc_freed_bytes = gcResult.freed;
       summary.gc_duration = gcResult.duration;
 
+      // Still too full after the normal cleanup: let younger videos go too.
+      // Measured after the GC, so it only acts on space really in use.
+      const early = await this.releaseEarlyIfFull();
+      summary.released_early = early.unpinned;
+      summary.bytes_freed_early = early.bytesFreed;
+      summary.gc_freed_bytes += early.gcFreed;
+      summary.gc_duration += early.gcDuration;
+      summary.errors.push(...early.errors);
+
       // Check for overdue pins
       const overdueResult = await this.checkOverduePins();
       summary.overdue_pins = overdueResult.overdue;
@@ -445,10 +559,10 @@ class CleanupWorker {
       const today = new Date().toISOString().split('T')[0];
       await this.db.updateCleanupStats(today, {
         invalid_pins_removed: summary.invalid_cleaned + summary.rejected_unpinned,
-        migrated_pins_unpinned: summary.migrated_unpinned,
+        migrated_pins_unpinned: summary.migrated_unpinned + summary.released_early,
         bytes_freed_invalid: summary.bytes_freed_invalid + summary.bytes_freed_rejected,
-        bytes_freed_migrated: summary.bytes_freed_migrated,
-        gc_runs: 1,
+        bytes_freed_migrated: summary.bytes_freed_migrated + summary.bytes_freed_early,
+        gc_runs: 1 + early.gcRuns,
         gc_duration_seconds: summary.gc_duration,
         gc_bytes_freed: summary.gc_freed_bytes
       });
@@ -494,7 +608,7 @@ class CleanupWorker {
       await this.db.logEvent({
         event_type: 'cleanup',
         severity: summary.errors.length > 0 ? 'warning' : 'info',
-        message: `Cleanup complete: unpinned ${summary.migrated_unpinned}, cleaned ${summary.invalid_cleaned}, freed ${summary.gc_freed_bytes} bytes`,
+        message: `Cleanup complete: unpinned ${summary.migrated_unpinned + summary.released_early}, cleaned ${summary.invalid_cleaned}, freed ${summary.gc_freed_bytes} bytes`,
         metadata: summary
       });
 
