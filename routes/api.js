@@ -1,3 +1,4 @@
+const path = require('path');
 const express = require('express');
 const router = express.Router();
 const { getDatabase } = require('../utils/database');
@@ -5,6 +6,7 @@ const { getIPFSClient } = require('../utils/ipfs');
 const { getDiscordNotifier } = require('../utils/discord');
 const { getMongoDBClient } = require('../utils/mongo');
 const { videoIdentity } = require('../utils/videoIdentity');
+const { readRecentLogs } = require('../utils/recentLogs');
 const logger = require('../utils/logger');
 const config = require('../utils/config');
 const capacity = require('../utils/capacity');
@@ -1210,35 +1212,12 @@ router.get('/gc/logs', requireAuth, async (req, res) => {
 });
 
 /**
- * Get recent log lines from combined.log
+ * Get recent log lines, newest first, from the current log file
  */
 router.get('/logs/recent', requireAuth, async (req, res) => {
   try {
-    const { lines = 50 } = req.query;
-    const fs = require('fs');
-    const path = require('path');
-    
-    const logPath = path.join(__dirname, '..', 'logs', 'combined.log');
-    
-    if (!fs.existsSync(logPath)) {
-      return res.json({ logs: [], message: 'No log file found' });
-    }
-    
-    // Read last N lines efficiently
-    const content = fs.readFileSync(logPath, 'utf8');
-    const allLines = content.trim().split('\n');
-    const recentLines = allLines.slice(-parseInt(lines, 10));
-    
-    // Parse JSON log lines
-    const parsedLogs = recentLines.map(line => {
-      try {
-        return JSON.parse(line);
-      } catch {
-        return { level: 'info', message: line, timestamp: '' };
-      }
-    }).reverse(); // Most recent first
-    
-    res.json({ logs: parsedLogs });
+    const logs = await readRecentLogs(path.join(__dirname, '..', 'logs'), req.query.lines);
+    res.json(logs.length ? { logs } : { logs, message: 'No log file found' });
   } catch (error) {
     logger.error('Failed to get recent logs:', error);
     res.status(500).json({ error: 'Failed to get logs' });
