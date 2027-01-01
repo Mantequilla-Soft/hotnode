@@ -48,7 +48,7 @@
     <!-- Capacity & Alert Thresholds -->
     <div class="card">
       <h3>Capacity &amp; Alert Thresholds</h3>
-      <p class="text-muted">All values are a percent of the IPFS repo (RepoSize / StorageMax).</p>
+      <p class="text-muted">Percentages are of the IPFS repo (RepoSize / StorageMax).</p>
       <% if (capacityPaused) { %>
         <p class="danger-text"><strong>The cutoff is active: this node is not accepting uploads right now.</strong></p>
       <% } %>
@@ -64,6 +64,21 @@
             <label for="resumePercent">Resume below (%):</label>
             <input type="number" id="resumePercent" min="1" max="100" step="1" required value="<%= thresholds.resume_percent %>">
             <small class="text-muted">Must be lower than the stop value, so the node doesn't flip on and off at the line</small>
+          </div>
+
+          <h4>Early release</h4>
+          <div class="form-group">
+            <label for="earlyReleasePercent">Release videos early from (%):</label>
+            <input type="number" id="earlyReleasePercent" min="1" max="100" step="1" required value="<%= thresholds.early_release_percent %>">
+            <small class="text-muted">If the repo is still this full after the daily cleanup, videos under <%= config.retention.min_age_days %> days old go too, oldest first. Only with an S3 copy and no recent views. Must be lower than the stop value</small>
+          </div>
+          <div class="form-group">
+            <label for="earlyReleaseTarget">Until usage is down to (%):</label>
+            <input type="number" id="earlyReleaseTarget" min="1" max="100" step="1" required value="<%= thresholds.early_release_target_percent %>">
+          </div>
+          <div class="form-group">
+            <label for="earlyReleaseMinAge">Never release videos younger than (days):</label>
+            <input type="number" id="earlyReleaseMinAge" min="1" max="100" step="1" required value="<%= thresholds.early_release_min_age_days %>">
           </div>
 
           <h4>Alerts</h4>
@@ -299,7 +314,10 @@
         resume_percent: val('resumePercent'),
         overdue_alert_percent: val('overdueAlertPercent'),
         disk_warning_percent: val('diskWarningPercent'),
-        disk_critical_percent: val('diskCriticalPercent')
+        disk_critical_percent: val('diskCriticalPercent'),
+        early_release_percent: val('earlyReleasePercent'),
+        early_release_target_percent: val('earlyReleaseTarget'),
+        early_release_min_age_days: val('earlyReleaseMinAge')
       };
 
       try {

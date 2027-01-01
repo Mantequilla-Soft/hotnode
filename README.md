@@ -124,7 +124,10 @@ HEALTH_DISK_CRITICAL_PERCENT=90
 HEALTH_OVERDUE_ALERT_REPO_PERCENT=30  # hourly overdue-pin alert above this repo usage
 HEALTH_CAPACITY_STOP_PERCENT=80       # stop accepting uploads at this repo usage
 HEALTH_CAPACITY_RESUME_PERCENT=75     # ...and resume below this
-# These are defaults: the Settings page overrides all five health thresholds at runtime.
+HEALTH_EARLY_RELEASE_PERCENT=50       # daily cleanup lets videos go before 30 days above this (S3 target)
+HEALTH_EARLY_RELEASE_TARGET_PERCENT=45 # ...oldest first, until usage is down to this
+HEALTH_EARLY_RELEASE_MIN_AGE_DAYS=10  # ...but never younger than this
+# These are defaults: the Settings page overrides all of these health thresholds at runtime.
 ```
 
 See `.env.example` for all available options with descriptions.
