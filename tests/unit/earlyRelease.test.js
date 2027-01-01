@@ -113,6 +113,22 @@ describe('releaseEarlyIfFull', () => {
   });
 });
 
+describe('a failed database write after an unpin', () => {
+  beforeEach(() => { worker.db.updatePin = async () => { throw new Error('SQLITE_FULL'); }; });
+
+  test('still counts: the release stops at the target, GC runs, the error shows', async () => {
+    const r = await worker.releaseEarlyIfFull();
+    assert.deepEqual(removed, ['Qm1', 'Qm2', 'Qm3']);
+    assert.equal(r.unpinned, 3);
+    assert.equal(r.bytesFreed, 9);
+    assert.equal(r.gcRuns, 1);
+    assert.equal(r.percentAfter, 43);
+    assert.equal(r.errors.length, 3);
+    assert.match(r.errors[0], /not recorded: SQLITE_FULL/);
+    assert.deepEqual(archived, removed);
+  });
+});
+
 describe('pins without a stored size', () => {
   beforeEach(() => { for (const p of pins) p.size_bytes = null; });
 
@@ -174,6 +190,28 @@ describe('usage that cannot be measured after the release', () => {
 });
 
 describe('run', () => {
+  test('overlapping runs are one run; the next one is new, also after a failure', async () => {
+    let runs = 0, finish;
+    worker.runCleanup = () => { runs++; return new Promise((resolve, reject) => { finish = { resolve, reject }; }); };
+    try {
+      const a = worker.run();
+      const b = worker.run();
+      assert.equal(runs, 1);
+      finish.resolve('summary');
+      assert.deepEqual(await Promise.all([a, b]), ['summary', 'summary']);
+
+      const c = worker.run();
+      assert.equal(runs, 2);
+      finish.reject(new Error('gc'));
+      await assert.rejects(c, /gc/);
+
+      const d = worker.run();
+      assert.equal(runs, 3);
+      finish.resolve();
+      await d;
+    } finally { delete worker.runCleanup; }
+  });
+
   test('normal cleanup and GC are enough: no early release', async () => {
     worker.unpinDormantContent = async () => { worker.ipfs.pinned += 5; return { unpinned: 1, bytesFreed: 5, errors: [] }; };
     worker.cleanupInvalidContent = async () => ({ cleaned: 0, bytesFreed: 0, errors: [] });

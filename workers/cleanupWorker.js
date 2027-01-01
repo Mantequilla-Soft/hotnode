@@ -59,6 +59,7 @@ class CleanupWorker {
     this.unpinRejected = config.cleanup.unpin_rejected;
     this.rejectedGraceDays = config.cleanup.rejected_grace_days;
     this.checkPlayback = checkPlayback;
+    this.activeRun = null;
     this.mongo = null; // resolved lazily: only pins without owner/permlink need it
   }
 
@@ -235,14 +236,22 @@ class CleanupWorker {
         // Unpin from hot node
         await this.ipfs.pinRm(pin.cid);
 
-        // Update database
-        await this.db.updatePin(pin.cid, {
-          unpinned: 1,
-          unpinned_at: new Date().toISOString()
-        });
-
+        // The pin is gone now, whatever happens below: count it first, so
+        // maxBytes holds and the caller knows there is something to GC.
         unpinned++;
         bytesFreed += size;
+
+        // Update database. On failure still flip the video to S3, since this
+        // node no longer has it.
+        try {
+          await this.db.updatePin(pin.cid, {
+            unpinned: 1,
+            unpinned_at: new Date().toISOString()
+          });
+        } catch (error) {
+          errors.push(`${pin.cid}: unpinned, but not recorded: ${error.message}`);
+          logger.error(`Unpinned ${pin.cid} but failed to record it:`, error.message);
+        }
         logger.info(`Unpinned dormant: ${pin.cid} (owner=${pin.owner || 'unknown'})`);
         if (s3On) await s3.archiveAfterUnpin(pin.cid);
       } catch (error) {
@@ -506,9 +515,20 @@ class CleanupWorker {
   }
 
   /**
-   * Run the cleanup worker
+   * Run the cleanup worker. One run at a time: the daily schedule and the
+   * manual button can overlap, and two runs would each release videos up to
+   * the full early-release amount. A second call joins the run in progress.
    */
-  async run() {
+  run() {
+    if (this.activeRun) {
+      logger.info('Cleanup is already running; joining that run');
+      return this.activeRun;
+    }
+    this.activeRun = this.runCleanup().finally(() => { this.activeRun = null; });
+    return this.activeRun;
+  }
+
+  async runCleanup() {
     const summary = {
       migrated_unpinned: 0,
       invalid_cleaned: 0,
