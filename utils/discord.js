@@ -179,25 +179,33 @@ class DiscordNotifier {
    * the repo was over the early-release limit (see CleanupWorker).
    */
   async notifyEarlyRelease(result, thresholds) {
-    const stillFull = result.percentAfter >= thresholds.early_release_percent;
+    // null: usage could not be measured after the release
+    const unknown = result.percentAfter === null;
+    const stillFull = !unknown && result.percentAfter >= thresholds.early_release_percent;
     const gb = (result.bytesFreed / (1024 * 1024 * 1024)).toFixed(2);
     let message = `Repo usage was ${result.percentBefore}% after the normal cleanup (limit ${thresholds.early_release_percent}%). ` +
       (result.unpinned > 0
         ? `${result.unpinned} videos were let go before their usual age, oldest first. They play from S3.`
         : 'No videos were let go early.');
-    if (stillFull) {
+    if (unknown) {
+      message += ' **Usage afterwards could not be measured.**';
+    } else if (stillFull) {
       message += ` **Usage is still ${result.percentAfter}%**. What is left may be too new, still watched, or not confirmed in S3. Uploads stop at ${thresholds.stop_percent}%.`;
     }
     if (result.errors.length > 0) {
       message += `\n${result.errors.length} problem(s), first: ${String(result.errors[0]).slice(0, 300)}`;
     }
 
+    let title = '📦 Storage Limit Reached: Videos Released Early';
+    if (unknown) title = '⚠️ Videos Released Early: Storage Usage Unknown';
+    if (stillFull) title = '🚨 Storage Still Above Limit After Early Release';
+
     await this.send(
-      stillFull ? '🚨 Storage Still Above Limit After Early Release' : '📦 Storage Limit Reached: Videos Released Early',
+      title,
       message,
       stillFull ? 'red' : 'orange',
       [
-        { name: 'Repo Usage', value: `${result.percentBefore}% → ${result.percentAfter}%`, inline: true },
+        { name: 'Repo Usage', value: `${result.percentBefore}% → ${unknown ? 'unknown' : `${result.percentAfter}%`}`, inline: true },
         { name: 'Released', value: `${result.unpinned} videos (${gb} GB)`, inline: true },
         { name: 'Minimum Age', value: `${thresholds.early_release_min_age_days} days`, inline: true }
       ]

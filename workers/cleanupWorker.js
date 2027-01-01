@@ -192,7 +192,8 @@ class CleanupWorker {
 
   /**
    * Unpin the given dormant pins in order, stopping once `maxBytes` have been
-   * let go (default: all of them).
+   * let go (default: all of them). With a limit, a pin whose size can't be
+   * found out stays: it would not count, and the limit would never be met.
    */
   async unpinDormantPins(pins, { s3On, maxBytes = Infinity }) {
     const s3 = getS3Worker();
@@ -221,6 +222,16 @@ class CleanupWorker {
           }
         }
 
+        let size = pin.size_bytes || 0;
+        if (size <= 0 && maxBytes !== Infinity) {
+          size = Number(await this.ipfs.getCIDSize(pin.cid)) || 0;
+          if (size <= 0) {
+            errors.push(`${pin.cid}: kept, its size is unknown`);
+            logger.warn(`Keeping ${pin.cid}: its size is unknown`);
+            continue;
+          }
+        }
+
         // Unpin from hot node
         await this.ipfs.pinRm(pin.cid);
 
@@ -231,7 +242,7 @@ class CleanupWorker {
         });
 
         unpinned++;
-        bytesFreed += pin.size_bytes || 0;
+        bytesFreed += size;
         logger.info(`Unpinned dormant: ${pin.cid} (owner=${pin.owner || 'unknown'})`);
         if (s3On) await s3.archiveAfterUnpin(pin.cid);
       } catch (error) {
@@ -296,6 +307,7 @@ class CleanupWorker {
         result.errors.push(...released.errors);
 
         if (released.unpinned > 0) {
+          result.percentAfter = null;   // unknown until measured after the GC
           const gc = await this.runGarbageCollection();
           result.gcRuns = 1;
           result.gcFreed = gc.freed;
@@ -313,12 +325,13 @@ class CleanupWorker {
   }
 
   async reportEarlyRelease(result, thresholds) {
-    const stillFull = result.percentAfter >= thresholds.early_release_percent;
+    const after = result.percentAfter;
+    const notConfirmed = after === null || after >= thresholds.early_release_percent;
     try {
       await this.db.logEvent({
         event_type: 'early_release',
-        severity: stillFull || result.errors.length > 0 ? 'warning' : 'info',
-        message: `Early release: ${result.unpinned} videos let go early (${(result.bytesFreed / (1024 * 1024 * 1024)).toFixed(2)} GB), repo ${result.percentBefore}% -> ${result.percentAfter}%`,
+        severity: notConfirmed || result.errors.length > 0 ? 'warning' : 'info',
+        message: `Early release: ${result.unpinned} videos let go early (${(result.bytesFreed / (1024 * 1024 * 1024)).toFixed(2)} GB), repo ${result.percentBefore}% -> ${after === null ? 'unknown' : `${after}%`}`,
         metadata: { ...result, early_release_percent: thresholds.early_release_percent, early_release_target_percent: thresholds.early_release_target_percent, early_release_min_age_days: thresholds.early_release_min_age_days }
       });
     } catch (error) {

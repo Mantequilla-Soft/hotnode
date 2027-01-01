@@ -6,6 +6,7 @@ stubModule('workers/syncLastServedWorker', { LAST_SYNC_OK_KEY: 'last_sync_ok' })
 let s3;
 stubModule('workers/s3Worker', { getS3Worker: () => s3 });
 const { getCleanupWorker } = loadFresh('workers/cleanupWorker');
+const { getDiscordNotifier } = loadFresh('utils/discord');
 
 // StorageMax is 100 bytes, so bytes and percent are the same number.
 let worker, repoSize, removed, alerts, events, query, pins, archived, stats;
@@ -35,7 +36,8 @@ beforeEach(() => {
   worker.ipfs = {
     pinned: 0,
     async repoStat() { return { RepoSize: String(repoSize), StorageMax: '100' }; },
-    async pinRm(cid) { removed.push(cid); this.pinned += pins.find((p) => p.cid === cid).size_bytes; },
+    async pinRm(cid) { removed.push(cid); this.pinned += pins.find((p) => p.cid === cid).size_bytes || 3; },
+    async getCIDSize() { return 0; },
     async repoGC() { repoSize -= this.pinned; this.pinned = 0; }
   };
   worker.discord = { notifyGCComplete: async () => {}, notifyEarlyRelease: async (r) => alerts.push(r) };
@@ -104,13 +106,90 @@ describe('releaseEarlyIfFull', () => {
     worker.discord.notifyEarlyRelease = async () => { throw new Error('webhook'); };
     const r = await worker.releaseEarlyIfFull();
     assert.match(r.errors[0], /gc lock/);
+    assert.equal(r.percentAfter, null);
     assert.equal(r.unpinned, 3);
     worker.ipfs.repoStat = async () => { throw new Error('down'); };
     assert.equal((await worker.releaseEarlyIfFull()).triggered, false);
   });
 });
 
+describe('pins without a stored size', () => {
+  beforeEach(() => { for (const p of pins) p.size_bytes = null; });
+
+  test('the size is looked up, so the target still stops the release', async () => {
+    worker.ipfs.getCIDSize = async () => 3;
+    const r = await worker.releaseEarlyIfFull();
+    assert.deepEqual(removed, ['Qm1', 'Qm2', 'Qm3']);
+    assert.equal(r.bytesFreed, 9);
+  });
+
+  test('still unknown: kept and reported', async () => {
+    const r = await worker.releaseEarlyIfFull();
+    assert.deepEqual(removed, []);
+    assert.equal(r.errors.length, 5);
+    assert.match(r.errors[0], /size is unknown/);
+  });
+
+  test('the normal cleanup, which has no limit, unpins them as before', async () => {
+    const r = await worker.unpinDormantPins(pins, { s3On: true });
+    assert.equal(r.unpinned, 5);
+  });
+});
+
+describe('usage that cannot be measured after the release', () => {
+  const t = { early_release_percent: 50, early_release_min_age_days: 10, stop_percent: 80 };
+  async function sent(percentAfter) {
+    const d = getDiscordNotifier();
+    let out;
+    d.send = async (title, message, color, fields) => { out = { title, message, color, usage: fields[0].value }; };
+    try {
+      await d.notifyEarlyRelease({ percentBefore: 52, percentAfter, unpinned: 3, bytesFreed: 9, errors: [] }, t);
+    } finally { delete d.send; }
+    return out;
+  }
+
+  test('GC worked but the last reading failed: unknown, logged as a warning', async () => {
+    const gc = worker.ipfs.repoGC.bind(worker.ipfs);
+    const stat = worker.ipfs.repoStat;
+    worker.ipfs.repoGC = async () => {
+      await gc();
+      worker.ipfs.repoStat = async () => { throw new Error('down'); };
+    };
+    const r = await worker.releaseEarlyIfFull();
+    worker.ipfs.repoStat = stat;
+    assert.equal(r.percentAfter, null);
+    assert.equal(events[0].severity, 'warning');
+    assert.match(events[0].message, /52% -> unknown/);
+  });
+
+  test('Discord says unknown, neither full nor fine', async () => {
+    const m = await sent(null);
+    assert.match(m.title, /Unknown/);
+    assert.match(m.message, /could not be measured/);
+    assert.doesNotMatch(m.message, /still/);
+    assert.equal(m.usage, '52% → unknown');
+    assert.match((await sent(51)).title, /Still Above/);
+    assert.match((await sent(44)).title, /Limit Reached/);
+  });
+});
+
 describe('run', () => {
+  test('normal cleanup and GC are enough: no early release', async () => {
+    worker.unpinDormantContent = async () => { worker.ipfs.pinned += 5; return { unpinned: 1, bytesFreed: 5, errors: [] }; };
+    worker.cleanupInvalidContent = async () => ({ cleaned: 0, bytesFreed: 0, errors: [] });
+    worker.unpinDeadRejectedContent = async () => ({ unpinned: 0, bytesFreed: 0, errors: [] });
+    worker.checkOverduePins = async () => ({ overdue: 0 });
+    try {
+      const s = await worker.run();   // 52 -> 47 from the normal GC alone
+      assert.equal(s.released_early, 0);
+      assert.deepEqual(removed, []);
+      assert.equal(stats.gc_runs, 1);
+      assert.equal(alerts.length, 0);
+    } finally {
+      for (const m of ['unpinDormantContent', 'cleanupInvalidContent', 'unpinDeadRejectedContent', 'checkOverduePins']) delete worker[m];
+    }
+  });
+
   test('early release runs after the normal cleanup and is counted in the stats', async () => {
     worker.unpinDormantContent = async () => ({ unpinned: 1, bytesFreed: 5, errors: [] });
     worker.cleanupInvalidContent = async () => ({ cleaned: 0, bytesFreed: 0, errors: [] });
